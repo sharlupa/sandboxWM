@@ -1,5 +1,41 @@
 # sandboxWM
 
+Daily-use additions: ordinary floating windows and automatic dialogs;
+bidirectional X11/Wayland clipboard and primary selection; clipboard-manager
+protocols; configurable XKB/libinput; command bindings, autostart, live config
+reload and local IPC. See `config/input.conf` and `config/desktop.conf`.
+`Super+V` toggles floating, `Super+LMB` moves and `Super+RMB` resizes it.
+`Super+F6` reloads immediately; invalid edits preserve the previous config.
+
+The native DRM backend supports multiple outputs on **one selected GPU**,
+hotplug and fractional scaling. Tiles stay inside monitor boundaries;
+workspaces are shared across outputs. Configure `[outputs."DP-1"]` with
+`mode`, `scale`, `position` and `disabled`. Cross-GPU rendering is not
+implemented, and wlr-output-management remains read-only.
+
+Native sessions implement ext-session-lock, ext-idle-notify and idle-inhibit.
+Lock confirmation waits for a covered frame on every output; locker crashes
+leave the session locked. WM bindings, IPC and screencopy are blocked while
+locked. Nested Winit sessions do not advertise session-lock because they
+cannot securely lock their host. Verify your locker/PAM/suspend setup on the
+target machine before depending on it.
+
+IPC: `sandboxWM msg outputs`, `msg windows`, `msg reload`, `msg workspace 2`,
+`msg floating`, `msg fullscreen`, `msg quit`. Run from a terminal inside the
+session so `SANDBOXWM_SOCKET` is inherited. XWayland is restarted on failure.
+
+`make install` installs the binary, session launcher, display-manager entry
+and portal preferences to `PREFIX` (default `/usr/local`). External panels,
+locker, PipeWire/portals and a polkit agent still need to be installed.
+Changing GPU, workspace count or pointer-lock globals requires restarting;
+existing physics bodies/materials keep their settings until recreated.
+
+Validation: `cargo test --locked`; `cargo build --locked` followed by
+`python3 tests/integration-smoke.py` exercises a separate headless Weston
+and nested sandboxWM, real X11/Wayland selections, XWayland crash recovery,
+IPC, config reload and screencopy. Native multi-monitor DRM, hardware input
+and suspend/resume still need testing on the target machine.
+
 [Русская версия](./README.md)
 
 **sandboxWM** is an experimental Rust Wayland compositor. A normal BSP/Dwindle tiling desktop turns into a physical sandbox on the fly: windows fall, collide and rotate. You can draw shelves, glue, trampolines and ropes with the cursor, link windows with welds, springs and ropes, squish windows like jelly and cut them into pieces with a knife. All of it is saved when you quit.

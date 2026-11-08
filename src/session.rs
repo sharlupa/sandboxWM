@@ -157,6 +157,8 @@ pub struct SavedWindow {
     pub pid: u32,
     /// Размер геометрии окна; 0 — неизвестен.
     pub size: [i32; 2],
+    /// Floating geometry in logical desktop coordinates.
+    pub tiled_floating: Option<[i32; 4]>,
     /// Множитель плотности.
     pub weight: f32,
     /// Мягкость мягкого окна (`body = "soft"`); в старых сессиях `> 0` —
@@ -178,6 +180,7 @@ impl Default for SavedWindow {
             cwd: None,
             pid: 0,
             size: [0, 0],
+            tiled_floating: None,
             weight: 1.0,
             softness: 0.0,
             body: crate::config::BodyKind::Rigid,
@@ -1323,6 +1326,7 @@ mod tests {
                     cwd: Some(s("/home/user")),
                     pid: 4242,
                     size: [1280, 720],
+                    tiled_floating: Some([30, 40, 800, 600]),
                     weight: 2.5,
                     softness: 0.3,
                     body: crate::config::BodyKind::Soft,
@@ -1352,6 +1356,7 @@ mod tests {
                     cwd: None,
                     pid: 0,
                     size: [1024, 768],
+                    tiled_floating: None,
                     weight: 1.0,
                     softness: 0.0,
                     body: crate::config::BodyKind::Jelly,

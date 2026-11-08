@@ -96,6 +96,9 @@ pub fn root_surface(surface: &WlSurface) -> WlSurface {
 /// после связи окна с поверхностью), но не когда клавиатуру забрала
 /// поверхность слоя: лаунчеру поверх игры нужна мышь.
 fn allowed(state: &AppState, surface: &WlSurface, keyboard_focus: Option<&WlSurface>) -> bool {
+    if state.locked {
+        return false;
+    }
     let root = root_surface(surface);
     if keyboard_focus == Some(&root) {
         return true;

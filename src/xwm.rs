@@ -30,6 +30,99 @@ impl XWaylandShellHandler for AppState {
 smithay::delegate_xwayland_shell!(AppState);
 
 impl XwmHandler for AppState {
+    fn disconnected(&mut self, _xwm: XwmId) {
+        self.xdisplay = None;
+        self.xwayland_retry = Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+        eprintln!("[xwayland] connection lost; scheduling restart");
+    }
+
+    fn allow_selection_access(
+        &mut self,
+        _xwm: XwmId,
+        _selection: smithay::wayland::selection::SelectionTarget,
+    ) -> bool {
+        !self.locked
+            && self
+                .seat
+                .get_keyboard()
+                .and_then(|k| k.current_focus())
+                .is_some_and(|f| matches!(f, crate::focus::KeyboardFocusTarget::X11(_)))
+    }
+
+    fn send_selection(
+        &mut self,
+        _xwm: XwmId,
+        ty: smithay::wayland::selection::SelectionTarget,
+        mime_type: String,
+        fd: std::os::fd::OwnedFd,
+    ) {
+        use smithay::wayland::selection::{
+            SelectionTarget, data_device::request_data_device_client_selection,
+            primary_selection::request_primary_client_selection,
+        };
+        if self.locked {
+            return;
+        }
+        let result = match ty {
+            SelectionTarget::Clipboard => {
+                request_data_device_client_selection(&self.seat, mime_type, fd)
+            }
+            SelectionTarget::Primary => request_primary_client_selection(&self.seat, mime_type, fd)
+                .map_err(|_| {
+                    smithay::wayland::selection::data_device::SelectionRequestError::NoSelection
+                }),
+        };
+        if let Err(err) = result {
+            eprintln!("[clipboard] selection: {err}");
+        }
+    }
+
+    fn new_selection(
+        &mut self,
+        xwm: XwmId,
+        ty: smithay::wayland::selection::SelectionTarget,
+        mime_types: Vec<String>,
+    ) {
+        use smithay::wayland::selection::{
+            SelectionTarget, data_device::set_data_device_selection,
+            primary_selection::set_primary_selection,
+        };
+        if self.locked {
+            return;
+        }
+        match ty {
+            SelectionTarget::Clipboard => {
+                set_data_device_selection(&self.display_handle, &self.seat, mime_types, xwm)
+            }
+            SelectionTarget::Primary => {
+                set_primary_selection(&self.display_handle, &self.seat, mime_types, xwm)
+            }
+        }
+    }
+
+    fn cleared_selection(&mut self, xwm: XwmId, ty: smithay::wayland::selection::SelectionTarget) {
+        use smithay::wayland::selection::{
+            SelectionTarget,
+            data_device::{clear_data_device_selection, current_data_device_selection_userdata},
+            primary_selection::{clear_primary_selection, current_primary_selection_userdata},
+        };
+        match ty {
+            SelectionTarget::Clipboard => {
+                let ours =
+                    current_data_device_selection_userdata(&self.seat).is_some_and(|id| *id == xwm);
+                if ours {
+                    clear_data_device_selection(&self.display_handle, &self.seat);
+                }
+            }
+            SelectionTarget::Primary => {
+                let ours =
+                    current_primary_selection_userdata(&self.seat).is_some_and(|id| *id == xwm);
+                if ours {
+                    clear_primary_selection(&self.display_handle, &self.seat);
+                }
+            }
+        }
+    }
     fn xwm_state(&mut self, _xwm: XwmId) -> &mut X11Wm {
         self.xwm.as_mut().expect("XWM запрошен до инициализации")
     }
@@ -245,7 +338,7 @@ impl AppState {
 pub fn spawn_xwayland(
     loop_handle: &smithay::reexports::calloop::LoopHandle<'static, AppState>,
     display_handle: &smithay::reexports::wayland_server::DisplayHandle,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<smithay::reexports::calloop::RegistrationToken, Box<dyn std::error::Error>> {
     // SANDBOXWM_XWAYLAND_LOG=<файл>: XWayland пишет в него свой протокол
     // Wayland (WAYLAND_DEBUG=client) — диагностика мыши в X11-играх.
     let debug_log = std::env::var_os("SANDBOXWM_XWAYLAND_LOG")
@@ -268,7 +361,7 @@ pub fn spawn_xwayland(
     )?;
 
     let lh = loop_handle.clone();
-    loop_handle.insert_source(xwayland, move |event, _, state| match event {
+    let token = loop_handle.insert_source(xwayland, move |event, _, state| match event {
         XWaylandEvent::Ready {
             x11_socket,
             display_number,
@@ -277,25 +370,29 @@ pub fn spawn_xwayland(
                 Ok(wm) => {
                     state.xwm = Some(wm);
                     state.xdisplay = Some(display_number);
+                    state.xwayland_retry = None;
                     unsafe { std::env::set_var("DISPLAY", format!(":{display_number}")) };
                     // Обновляем окружение systemd/dbus, чтобы порталы и
                     // активируемые сервисы тоже видели DISPLAY.
-                    let _ = std::process::Command::new("dbus-update-activation-environment")
-                        .arg("--systemd")
-                        .arg("DISPLAY")
-                        .spawn()
-                        .map(|mut child| child.wait());
+                    if state.session.is_some() {
+                        let _ = std::process::Command::new("dbus-update-activation-environment")
+                            .arg("--systemd")
+                            .arg("DISPLAY")
+                            .spawn()
+                            .map(|mut child| child.wait());
+                    }
                     println!("=====> XWayland готов: DISPLAY=:{display_number}");
                 }
                 Err(e) => eprintln!("[xwayland] не удалось запустить XWM: {e}"),
             }
         }
         XWaylandEvent::Error => {
-            eprintln!(
-                "[xwayland] Xwayland завершился с ошибкой (X11-приложения не будут работать)"
-            );
+            state.xdisplay = None;
+            state.xwayland_retry =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+            eprintln!("[xwayland] Xwayland завершился; повторный запуск через секунду");
         }
     })?;
 
-    Ok(())
+    Ok(token)
 }

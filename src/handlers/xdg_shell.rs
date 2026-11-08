@@ -57,6 +57,13 @@ impl XdgShellHandler for AppState {
         }
     }
 
+    fn parent_changed(&mut self, surface: ToplevelSurface) {
+        if let Some(window) = self.window_for_surface(surface.wl_surface()) {
+            self.floating_checked.remove(&window);
+            self.detect_floating(&window);
+        }
+    }
+
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let is_it = |w: &Window| w.toplevel().map(|t| t == &surface).unwrap_or(false);
         let window = self
@@ -124,6 +131,9 @@ impl XdgShellHandler for AppState {
     /// закрывает цепочку меню (раньше grab игнорировался — меню не
     /// закрывались по клику снаружи).
     fn grab(&mut self, surface: PopupSurface, seat: WlSeat, serial: Serial) {
+        if self.locked {
+            return;
+        }
         let Some(seat) = Seat::<Self>::from_resource(&seat) else {
             return;
         };

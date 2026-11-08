@@ -14,6 +14,8 @@ use smithay::wayland::selection::primary_selection::{
 };
 
 use crate::state::AppState;
+use smithay::wayland::selection::{SelectionSource, SelectionTarget};
+use std::os::fd::OwnedFd;
 
 impl SeatHandler for AppState {
     type KeyboardFocus = crate::focus::KeyboardFocusTarget;
@@ -32,7 +34,11 @@ impl SeatHandler for AppState {
         let focused = focused.as_ref();
         // Буфер обмена привязан к клиенту с клавиатурным фокусом: без этого
         // клиент не получает wl_data_offer и копирование/вставка не работают.
-        let client = focused.and_then(|s| self.display_handle.get_client(s.id()).ok());
+        let client = if self.locked {
+            None
+        } else {
+            focused.and_then(|s| self.display_handle.get_client(s.id()).ok())
+        };
         set_data_device_focus(&self.display_handle, seat, client.clone());
         set_primary_focus(&self.display_handle, seat, client);
         // Клавиатура ушла с игры — захват мыши снимается.
@@ -47,7 +53,38 @@ impl SeatHandler for AppState {
 smithay::delegate_seat!(AppState);
 
 impl SelectionHandler for AppState {
-    type SelectionUserData = ();
+    type SelectionUserData = smithay::xwayland::xwm::XwmId;
+
+    fn new_selection(
+        &mut self,
+        ty: SelectionTarget,
+        source: Option<SelectionSource>,
+        _seat: Seat<Self>,
+    ) {
+        if let Some(xwm) = self.xwm.as_mut() {
+            if let Err(err) = xwm.new_selection(ty, source.map(|s| s.mime_types())) {
+                eprintln!("[clipboard] Wayland → X11: {err}");
+            }
+        }
+    }
+
+    fn send_selection(
+        &mut self,
+        ty: SelectionTarget,
+        mime_type: String,
+        fd: OwnedFd,
+        _seat: Seat<Self>,
+        user_data: &Self::SelectionUserData,
+    ) {
+        if self.locked {
+            return;
+        }
+        if let Some(xwm) = self.xwm.as_mut().filter(|x| x.id() == *user_data) {
+            if let Err(err) = xwm.send_selection(ty, mime_type, fd, self.loop_handle.clone()) {
+                eprintln!("[clipboard] X11 → Wayland: {err}");
+            }
+        }
+    }
 }
 
 impl DataDeviceHandler for AppState {
@@ -67,3 +104,20 @@ impl PrimarySelectionHandler for AppState {
 
 smithay::delegate_data_device!(AppState);
 smithay::delegate_primary_selection!(AppState);
+
+impl smithay::wayland::selection::wlr_data_control::DataControlHandler for AppState {
+    fn data_control_state(
+        &self,
+    ) -> &smithay::wayland::selection::wlr_data_control::DataControlState {
+        &self.data_control_state
+    }
+}
+smithay::delegate_data_control!(AppState);
+impl smithay::wayland::selection::ext_data_control::DataControlHandler for AppState {
+    fn data_control_state(
+        &self,
+    ) -> &smithay::wayland::selection::ext_data_control::DataControlState {
+        &self.ext_data_control_state
+    }
+}
+smithay::delegate_ext_data_control!(AppState);

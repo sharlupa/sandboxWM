@@ -2,6 +2,7 @@
 
 use smithay::desktop::Window;
 use smithay::utils::{Logical, Point, Rectangle};
+use smithay::wayland::seat::WaylandFocus;
 
 use crate::state::{AppState, LayoutMode};
 
@@ -25,11 +26,14 @@ impl AppState {
 
     /// Тайловый прямоугольник окна (как его расставит `recalculate_layout`).
     pub fn tile_rect(&self, window: &Window) -> Option<Rectangle<i32, Logical>> {
-        let cell = self
-            .tile_tree
+        if self.floating_windows.contains_key(window) {
+            return None;
+        }
+        let mut rects = Vec::new();
+        self.tile_tree
             .as_ref()?
-            .area_for(window, self.tiling_area())?;
-        Some(crate::tiling::shrink(cell, GAPS_IN))
+            .collect_output_rects(&self.tiling_areas(), GAPS_IN, &mut rects);
+        rects.into_iter().find(|(w, _)| w == window).map(|(_, r)| r)
     }
 
     /// BSP tiling layout calculation.
@@ -37,11 +41,12 @@ impl AppState {
         if self.layout_mode != LayoutMode::Tiling {
             return;
         }
+        self.place_floating_windows();
         let Some(tree) = &self.tile_tree else {
             return;
         };
         let mut rects = Vec::new();
-        tree.collect_rects(self.tiling_area(), GAPS_IN, &mut rects);
+        tree.collect_output_rects(&self.tiling_areas(), GAPS_IN, &mut rects);
         // map_element поднимает окно наверх стека — сохраняем порядок, чтобы
         // перерасчёт не прятал X11-меню под окна и не терял поднятое окно.
         let order: Vec<Window> = self.space.elements().cloned().collect();
@@ -121,7 +126,11 @@ impl AppState {
 
     /// Ставит окно в прямоугольник тайла. Возвращает true, если окно
     /// перемещалось в Space (порядок стека нужно восстановить).
-    fn apply_window_geometry(&mut self, window: &Window, rect: Rectangle<i32, Logical>) -> bool {
+    pub(crate) fn apply_window_geometry(
+        &mut self,
+        window: &Window,
+        rect: Rectangle<i32, Logical>,
+    ) -> bool {
         if !self.space.elements().any(|w| w == window) {
             // Окно уже закрыто/размаплено — не возвращаем его в Space.
             return false;
@@ -133,6 +142,9 @@ impl AppState {
             self.space.map_element(window.clone(), loc, false);
         }
 
+        if let Some(surface) = window.wl_surface() {
+            self.update_surface_scale(&surface);
+        }
         // Ask the client to resize its surface — but only if the size actually
         // changed. Sending a configure with the same size on every relayout used
         // to trigger an O(N²) "configure storm".

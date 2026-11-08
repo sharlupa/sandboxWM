@@ -309,6 +309,13 @@ pub struct OverlayElement {
 }
 
 impl OverlayElement {
+    pub fn map_output(&mut self, scale: f64, offset: smithay::utils::Point<i32, Physical>) {
+        for vertex in self.verts.chunks_exact_mut(6) {
+            vertex[0] = vertex[0] * scale as f32 + offset.x as f32;
+            vertex[1] = vertex[1] * scale as f32 + offset.y as f32;
+        }
+        self.geometry = crate::render::map_rect(self.geometry, scale, offset);
+    }
     pub fn new(id: Id, commit: CommitCounter, geometry: OverlayGeometry) -> Option<Self> {
         let bounds = geometry.bounds()?;
         Some(Self {

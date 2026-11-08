@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=sandboxWM
+Comment=Wayland compositor with tiling and a physics sandbox
+Exec=sandboxwm-session
+TryExec=sandboxWM
+Type=Application
+DesktopNames=sandboxWM

@@ -107,18 +107,21 @@ fn move_pointer(
     serial: Serial,
     time: u32,
 ) -> bool {
-    let screen = state.output_size();
-    let pos: Point<f64, Logical> = (
-        target.x.clamp(0.0, (screen.w - 1) as f64),
-        target.y.clamp(0.0, (screen.h - 1) as f64),
-    )
-        .into();
+    let pos = state.constrain_pointer(target);
     state.pointer_location = pos;
     // DRM: программный курсор → нужен кадр. Winit: курсор рисует хост.
     if state.session.is_some() {
         state.needs_render = true;
     }
 
+    if state.locked {
+        let (focus, location, _) = pointer_focus(state, pos.x, pos.y);
+        send_motion(state, focus, location, serial, time);
+        return true;
+    }
+    if state.floating_motion(pos) {
+        return false;
+    }
     // Полноэкранное окно получает указатель как есть.
     if state.fullscreen_window().is_none() {
         match state.layout_mode {
@@ -164,9 +167,9 @@ fn tile_resize_motion(state: &mut AppState, pos: Point<f64, Logical>) -> bool {
     if dx.abs() < 1.0 && dy.abs() < 1.0 {
         return true;
     }
-    let area = state.tiling_area();
+    let areas = state.tiling_areas();
     if let Some(mut tree) = state.tile_tree.take() {
-        if tree.resize_target(&resize_win, dx, dy, drag_left, drag_top, area) {
+        if tree.resize_on_outputs(&resize_win, (dx, dy), (drag_left, drag_top), &areas) {
             state.resize_start_ptr = Some((pos.x, pos.y));
             // Раскладка — раз в кадр через layout_dirty, а не на каждое
             // событие мыши (100–1000 Гц).
@@ -180,7 +183,8 @@ fn tile_resize_motion(state: &mut AppState, pos: Point<f64, Logical>) -> bool {
 
 /// WM сам ведёт указатель: ресайз тайла, камера, инструмент, перетаскивание.
 fn wm_pointer_interaction(state: &AppState) -> bool {
-    state.resize_window.is_some()
+    state.floating_drag.is_some()
+        || state.resize_window.is_some()
         || state.camera_pan_active
         || state.dragging
         || state.tool_active()
@@ -352,12 +356,27 @@ fn physics_pointer_focus(
 /// начало, позиция для клиента, окно). Порядок: панели и лаунчеры
 /// (layer-shell `overlay`/`top`), полноэкранное окно, окна режима, фоновые
 /// слои (`bottom`/`background`).
-fn pointer_focus(
+pub(crate) fn pointer_focus(
     state: &mut AppState,
     x: f64,
     y: f64,
 ) -> (PointerFocus, Point<f64, Logical>, Option<Window>) {
     let pos: Point<f64, Logical> = (x, y).into();
+    if state.locked {
+        let focus = state
+            .output_at(pos)
+            .and_then(|o| state.lock_surface_for(&o))
+            .map(|s| {
+                (
+                    s.wl_surface().clone(),
+                    state
+                        .output_at(pos)
+                        .map(|o| state.output_geometry(&o).loc.to_f64())
+                        .unwrap_or_default(),
+                )
+            });
+        return (focus, pos, None);
+    }
     // Кнопка зажата над панелью — до отпускания всё идёт панели.
     if state.pointer_on_layer && !state.forwarded_buttons.is_empty() {
         let focus = state
@@ -370,8 +389,11 @@ fn pointer_focus(
             return (Some(focus), pos, None);
         }
     }
-    let (focus, location, window) = if let Some(window) = state.fullscreen_window() {
-        let render_loc = (Point::<i32, Logical>::default() - window.geometry().loc).to_f64();
+    let (focus, location, window) = if let Some(window) = state
+        .fullscreen_window()
+        .filter(|_| state.fullscreen_rect().to_f64().contains(pos))
+    {
+        let render_loc = (state.fullscreen_rect().loc - window.geometry().loc).to_f64();
         // X11-окно растянуто на весь экран ещё до первого буфера, а игра
         // может захватить мышь сразу после map: указатель — на нём, как
         // только окно связано со своей поверхностью.
@@ -445,7 +467,8 @@ pub(super) fn handle_pointer_axis(
     time: u32,
 ) {
     // Super+колесо в физическом режиме — зум камеры к курсору, клиенту не шлём.
-    if state.layout_mode == LayoutMode::Physics
+    if !state.locked
+        && state.layout_mode == LayoutMode::Physics
         && state.fullscreen_window().is_none()
         && super_held(state)
         && vertical != 0.0
@@ -504,7 +527,32 @@ pub(super) fn handle_pointer_button(
     time_msec: u32,
 ) {
     let serial = SERIAL_COUNTER.next_serial();
+    if state.locked {
+        forward_button(state, button, btn_state, serial, time_msec, false);
+        return;
+    }
     let pos = state.pointer_location;
+    if btn_state == ButtonState::Released
+        && state.floating_drag.is_some()
+        && (button == BTN_LEFT || button == 273)
+    {
+        state.floating_drag = None;
+        state.queue_pointer_refresh();
+        return;
+    }
+    if state.layout_mode == LayoutMode::Tiling
+        && btn_state == ButtonState::Pressed
+        && super_held(state)
+        && (button == BTN_LEFT || button == 273)
+    {
+        if let Some((_, window)) = tiling_focus(state, pos) {
+            if let Some(rect) = state.floating_windows.get(&window).copied() {
+                state.focus_window(&window);
+                state.floating_drag = Some((window, pos, rect, button == 273));
+                return;
+            }
+        }
+    }
     let super_down = super_held(state);
     let pressed = btn_state == ButtonState::Pressed;
 

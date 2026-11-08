@@ -30,6 +30,7 @@ impl CompositorHandler for AppState {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        self.update_surface_scale(surface);
         // Поверхность курсора: wl_surface.offset сдвигает hotspot.
         if let CursorImageStatus::Surface(cursor) = &self.cursor_status {
             if cursor == surface {
@@ -76,6 +77,9 @@ impl CompositorHandler for AppState {
         if let Some(window) = found {
             let bbox = window.bbox();
             window.on_commit();
+            if window.bbox().size.w > 0 && window.bbox().size.h > 0 {
+                self.detect_floating(&window);
+            }
             // Окно впервые отрисовалось или сменило размер — под курсором
             // теперь, может быть, оно. Полноэкранное окно (игра) получает
             // указатель, как только у него появилась поверхность: раньше, чем

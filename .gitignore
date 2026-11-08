@@ -6,3 +6,6 @@
 .claude/
 .vscode/
 .idea/
+
+# Python integration-test cache
+__pycache__/

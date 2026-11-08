@@ -60,6 +60,23 @@ pub struct AppState {
 
     /// Загруженный при старте конфиг (см. `config.rs`).
     pub config: crate::config::Config,
+    pub config_fingerprint: u64,
+    pub config_checked: std::time::Instant,
+    pub children: Vec<std::process::Child>,
+    pub startup_done: bool,
+    pub startup_deadline: std::time::Instant,
+    pub input_devices: Vec<smithay::reexports::input::Device>,
+    pub outputs_dirty: bool,
+    pub output_positions: std::collections::HashMap<String, smithay::utils::Point<i32, Logical>>,
+    pub locked: bool,
+    pub session_lock_state: smithay::wayland::session_lock::SessionLockManagerState,
+    pub lock_pending: Option<smithay::wayland::session_lock::SessionLocker>,
+    pub lock_resource: Option<smithay::reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1>,
+    pub lock_surfaces: Vec<(smithay::output::Output, smithay::wayland::session_lock::LockSurface)>,
+    pub lock_waiting: std::collections::HashSet<String>,
+    pub lock_generation: u64,
+    pub idle_notifier: smithay::wayland::idle_notify::IdleNotifierState<Self>,
+    pub idle_inhibitors: Vec<WlSurface>,
 
     // Smithay states
     pub compositor_state: CompositorState,
@@ -71,8 +88,11 @@ pub struct AppState {
     pub xdg_decoration_state: XdgDecorationState,
     pub screencopy_state: crate::screencopy::ScreencopyState,
     pub data_device_state: DataDeviceState,
+    pub data_control_state: smithay::wayland::selection::wlr_data_control::DataControlState,
+    pub ext_data_control_state: smithay::wayland::selection::ext_data_control::DataControlState,
     pub primary_selection_state: PrimarySelectionState,
     pub wlr_output_manager_state: crate::output_manager::OutputManagerState,
+    pub fractional_scale_state: smithay::wayland::fractional_scale::FractionalScaleManagerState,
     pub viewporter_state: smithay::wayland::viewporter::ViewporterState,
     /// wlr-layer-shell: панели (waybar), фоны, лаунчеры, уведомления.
     pub layer_shell_state: smithay::wayland::shell::wlr_layer::WlrLayerShellState,
@@ -93,6 +113,9 @@ pub struct AppState {
     /// порядок нужно повторить на его первом коммите.
     pub x11_stacking_dirty: bool,
     pub xdisplay: Option<u32>,
+    pub xwayland_retry: Option<std::time::Instant>,
+    pub xwayland_source: Option<smithay::reexports::calloop::RegistrationToken>,
+    pub intercepted_keys: std::collections::HashSet<u32>,
 
     // WM states
     pub space: Space<Window>,
@@ -104,6 +127,9 @@ pub struct AppState {
     pub resize_start_ptr: Option<(f64, f64)>,
     pub resize_edges: Option<(bool, bool)>, // (drag_left, drag_top)
     pub tile_tree: Option<crate::tiling::TileNode>,
+    pub floating_windows: std::collections::HashMap<Window, Rectangle<i32, Logical>>,
+    pub floating_checked: std::collections::HashSet<Window>,
+    pub floating_drag: Option<(Window, smithay::utils::Point<f64, Logical>, Rectangle<i32, Logical>, bool)>,
 
     // ── Рабочие столы (см. workspace.rs) ────────────────────────────────
     /// Данные неактивных столов; слот активного пуст — его данные в полях ниже.
@@ -212,7 +238,27 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(display_handle: DisplayHandle, loop_handle: LoopHandle<'static, AppState>) -> Self {
+        let native =
+            std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("DISPLAY").is_none();
+        Self::new_for_backend(display_handle, loop_handle, native)
+    }
+
+    pub fn new_for_backend(
+        display_handle: DisplayHandle,
+        loop_handle: LoopHandle<'static, AppState>,
+        native: bool,
+    ) -> Self {
         let config = crate::config::Config::load();
+        // A nested host cannot provide a secure-lock presentation guarantee.
+        let session_lock_state = smithay::wayland::session_lock::SessionLockManagerState::new::<
+            Self,
+            _,
+        >(&display_handle, move |_| native);
+        let idle_notifier = smithay::wayland::idle_notify::IdleNotifierState::new(
+            &display_handle,
+            loop_handle.clone(),
+        );
+        smithay::wayland::idle_inhibit::IdleInhibitManagerState::new::<Self>(&display_handle);
         let compositor_state = CompositorState::new::<Self>(&display_handle);
         let shm_state = ShmState::new::<Self>(&display_handle, vec![]);
         let xdg_shell_state = XdgShellState::new::<Self>(&display_handle);
@@ -220,19 +266,44 @@ impl AppState {
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&display_handle);
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&display_handle, "seat0");
-        let _ = seat.add_keyboard(Default::default(), 200, 25);
+        if let Err(err) = seat.add_keyboard(
+            config.input.xkb_config(),
+            config.input.repeat_delay,
+            config.input.repeat_rate,
+        ) {
+            eprintln!("[input] invalid keymap: {err}; using default");
+            seat.add_keyboard(Default::default(), 200, 25)
+                .expect("default XKB keymap");
+        }
         let _ = seat.add_pointer();
+        let _ = seat.add_touch();
 
         let dmabuf_state = smithay::wayland::dmabuf::DmabufState::new();
         let screencopy_state = crate::screencopy::ScreencopyState::new::<Self>(&display_handle);
         let data_device_state = DataDeviceState::new::<Self>(&display_handle);
         let primary_selection_state = PrimarySelectionState::new::<Self>(&display_handle);
+        let data_control_state =
+            smithay::wayland::selection::wlr_data_control::DataControlState::new::<Self, _>(
+                &display_handle,
+                Some(&primary_selection_state),
+                |_| true,
+            );
+        let ext_data_control_state =
+            smithay::wayland::selection::ext_data_control::DataControlState::new::<Self, _>(
+                &display_handle,
+                Some(&primary_selection_state),
+                |_| true,
+            );
         let wlr_output_manager_state =
             crate::output_manager::OutputManagerState::new::<Self>(&display_handle);
         let xwayland_shell_state =
             smithay::wayland::xwayland_shell::XWaylandShellState::new::<Self>(&display_handle);
         // wp_viewporter: клиенты (видео, браузеры) сами кадрируют/масштабируют
         // буферы; рендер-элементы Smithay учитывают viewport автоматически.
+        let fractional_scale_state =
+            smithay::wayland::fractional_scale::FractionalScaleManagerState::new::<Self>(
+                &display_handle,
+            );
         let viewporter_state =
             smithay::wayland::viewporter::ViewporterState::new::<Self>(&display_handle);
         let layer_shell_state =
@@ -260,12 +331,30 @@ impl AppState {
             loop_handle,
             clock: Clock::new(),
             config,
+            config_fingerprint: crate::config::Config::fingerprint(),
+            config_checked: std::time::Instant::now(),
+            children: Vec::new(),
+            startup_done: false,
+            startup_deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+            input_devices: Vec::new(),
+            output_positions: Default::default(),
+            outputs_dirty: false,
+            locked: false,
+            session_lock_state,
+            lock_pending: None,
+            lock_resource: None,
+            lock_surfaces: Vec::new(),
+            lock_waiting: Default::default(),
+            lock_generation: 0,
+            idle_notifier,
+            idle_inhibitors: Vec::new(),
             compositor_state,
             shm_state,
             xdg_shell_state,
             popup_manager: PopupManager::default(),
             output_manager_state,
             wlr_output_manager_state,
+            fractional_scale_state,
             viewporter_state,
             layer_shell_state,
             relative_pointer_state,
@@ -276,10 +365,15 @@ impl AppState {
             xwm: None,
             x11_stacking_dirty: false,
             xdisplay: None,
+            xwayland_retry: None,
+            xwayland_source: None,
+            intercepted_keys: Default::default(),
             seat_state,
             xdg_decoration_state,
             screencopy_state,
             data_device_state,
+            data_control_state,
+            ext_data_control_state,
             primary_selection_state,
             space: Space::default(),
             seat,
@@ -288,6 +382,9 @@ impl AppState {
             resize_start_ptr: None,
             resize_edges: None,
             tile_tree: None,
+            floating_windows: Default::default(),
+            floating_checked: Default::default(),
+            floating_drag: None,
             workspaces,
             active_workspace: 0,
             fullscreen: None,
@@ -357,6 +454,11 @@ impl AppState {
     /// оно оставалось там, и после возврата в тайлинг закрытое окно занимало
     /// пустую ячейку (и даже заново попадало в Space).
     pub fn remove_window_common(&mut self, window: &Window) {
+        self.floating_windows.remove(window);
+        self.floating_checked.remove(window);
+        if self.floating_drag.as_ref().is_some_and(|d| &d.0 == window) {
+            self.floating_drag = None;
+        }
         // Окно со скрытого рабочего стола: убираем из его данных.
         if self.remove_hidden_window(window) {
             return;
@@ -406,23 +508,21 @@ impl AppState {
 
     /// Get the screen size from the first mapped output.
     pub fn output_size(&self) -> Size<i32, Logical> {
-        self.space
-            .outputs()
-            .next()
-            .and_then(|o| o.current_mode())
-            .map(|m| (m.size.w, m.size.h).into())
-            .unwrap_or_else(|| (1920, 1080).into())
+        self.desktop_geometry().size
     }
 
     /// Get current screen rectangle
     pub fn output_rect(&self) -> Rectangle<i32, Logical> {
-        let size = self.output_size();
-        Rectangle::new((0, 0).into(), size)
+        self.desktop_geometry()
     }
 
     /// Цвет фона из `[rendering] background`.
     pub fn background_color(&self) -> [f32; 4] {
-        crate::config::parse_color(&self.config.rendering.background)
+        if self.locked {
+            [0.0, 0.0, 0.0, 1.0]
+        } else {
+            crate::config::parse_color(&self.config.rendering.background)
+        }
     }
 
     /// Окно, которому принадлежит wl_surface (toplevel или X11).

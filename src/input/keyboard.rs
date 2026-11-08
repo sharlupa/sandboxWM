@@ -14,6 +14,9 @@ pub(super) fn handle_keyboard<B: InputBackend>(state: &mut AppState, event: B::K
     let keycode = event.key_code();
     let key_state = event.state();
 
+    if state.locked {
+        state.focus_lock_surface();
+    }
     let Some(kbd) = state.seat.get_keyboard() else {
         return;
     };
@@ -32,7 +35,14 @@ pub(super) fn handle_keyboard<B: InputBackend>(state: &mut AppState, event: B::K
                 .map(u32::from)
                 .unwrap_or(modified);
             let evdev = keysym.raw_code().raw().saturating_sub(8);
-            handle_key(app_state, modifiers, modified, base, evdev, key_state)
+            if key_state == KeyState::Released && app_state.intercepted_keys.remove(&evdev) {
+                return FilterResult::Intercept(());
+            }
+            let result = handle_key(app_state, modifiers, modified, base, evdev, key_state);
+            if key_state == KeyState::Pressed && matches!(result, FilterResult::Intercept(_)) {
+                app_state.intercepted_keys.insert(evdev);
+            }
+            result
         },
     );
 }
@@ -90,6 +100,23 @@ fn handle_key(
                     }
                 }
             }
+        }
+    }
+
+    // Locked sessions receive keys only in their lock surface; WM binds stay disabled.
+    if app_state.locked {
+        return FilterResult::Forward;
+    }
+    if key_state == KeyState::Pressed {
+        let command = app_state
+            .config
+            .binds
+            .iter()
+            .find(|b| crate::runtime::binding_matches(&b.key, modifiers, keysym, base))
+            .map(|b| b.command.clone());
+        if let Some(command) = command {
+            app_state.run_command(&command);
+            return FilterResult::Intercept(());
         }
     }
 
@@ -175,18 +202,16 @@ fn handle_key(
     let step = app_state.config.physics.camera_step;
 
     if mk(&ctrl.spawn_terminal) {
-        let wayland_display = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
-        let mut parts = ctrl.terminal.split_whitespace();
-        if let Some(cmd) = parts.next() {
-            let mut c = std::process::Command::new(cmd);
-            c.args(parts)
-                // DISPLAY не вырезаем: нативные модули Electron-приложений
-                // (discord_utils и т.п.) используют X11 и падают без него.
-                .env("WAYLAND_DISPLAY", &wayland_display);
-            if let Err(e) = c.spawn() {
-                eprintln!("[input] не удалось запустить терминал {cmd:?}: {e}");
-            }
-        }
+        app_state.run_command(&ctrl.terminal);
+        return FilterResult::Intercept(());
+    }
+
+    if mk(&ctrl.reload) {
+        app_state.reload_config();
+        return FilterResult::Intercept(());
+    }
+    if mk(&ctrl.toggle_floating) {
+        app_state.toggle_tiled_floating();
         return FilterResult::Intercept(());
     }
 

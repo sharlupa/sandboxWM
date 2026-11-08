@@ -15,6 +15,22 @@ use crate::state::{AppState, LayoutMode};
 use crate::workspace::Fullscreen;
 
 impl AppState {
+    pub fn fullscreen_rect(&self) -> Rectangle<i32, Logical> {
+        self.fullscreen
+            .as_ref()
+            .and_then(|fs| self.space.outputs().find(|o| o.name() == fs.output))
+            .or_else(|| self.space.outputs().next())
+            .map(|o| self.output_geometry(o))
+            .unwrap_or_else(|| self.output_rect())
+    }
+
+    pub fn refresh_fullscreen(&mut self) {
+        if let Some(window) = self.fullscreen_window() {
+            self.configure_fullscreen(&window, true, self.fullscreen_rect().size);
+            self.place_fullscreen_window();
+        }
+    }
+
     /// Полноэкранное окно активного стола.
     pub fn fullscreen_window(&self) -> Option<Window> {
         self.fullscreen
@@ -68,7 +84,11 @@ impl AppState {
     }
 
     fn set_fullscreen_impl(&mut self, window: &Window, on: bool, visible: bool) {
-        let screen = self.output_size();
+        let output = self.window_output(window);
+        let screen = output
+            .as_ref()
+            .map(|o| self.output_geometry(o).size)
+            .unwrap_or_else(|| self.output_size());
         if on {
             match self.fullscreen.clone() {
                 Some(cur) if &cur.window == window => {
@@ -95,6 +115,7 @@ impl AppState {
             self.fullscreen = Some(Fullscreen {
                 window: window.clone(),
                 restore_size,
+                output: output.map(|o| o.name()).unwrap_or_default(),
             });
             self.set_window_bodies_enabled(window, false);
             self.configure_fullscreen(window, true, screen);
@@ -176,7 +197,7 @@ impl AppState {
         } else if let Some(x11) = window.x11_surface() {
             let _ = x11.set_fullscreen(on);
             let geo = if on {
-                Rectangle::from_size(size)
+                Rectangle::new(self.fullscreen_rect().loc, size)
             } else {
                 Rectangle::new(x11.geometry().loc, size)
             };
@@ -199,7 +220,8 @@ impl AppState {
         let Some(window) = self.fullscreen_window() else {
             return;
         };
-        let loc = self.screen_origin_in_space();
+        let rect = self.fullscreen_rect();
+        let loc = rect.loc + self.screen_origin_in_space();
         let mut restack = false;
         if self.space.element_location(&window) != Some(loc) {
             self.space.map_element(window.clone(), loc, false);
@@ -212,7 +234,7 @@ impl AppState {
             restack = true;
         }
         if let Some(x11) = window.x11_surface() {
-            let target = Rectangle::from_size(self.output_size());
+            let target = rect;
             if x11.geometry() != target {
                 if crate::input::debug_pointer() {
                     eprintln!(

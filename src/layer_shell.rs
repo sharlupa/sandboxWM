@@ -173,7 +173,9 @@ impl AppState {
             return;
         }
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-        kbd.set_focus(self, Some(surface.into()), serial);
+        if !self.locked {
+            kbd.set_focus(self, Some(surface.into()), serial);
+        }
         self.needs_render = true;
     }
 
@@ -223,8 +225,10 @@ impl AppState {
         pos: Point<f64, Logical>,
         layers: &[Layer],
     ) -> Option<((WlSurface, Point<f64, Logical>), LayerSurface)> {
-        let output = self.space.outputs().next()?;
-        let map = layer_map_for_output(output);
+        let output = self.output_at(pos)?;
+        let origin = self.output_geometry(&output).loc;
+        let pos = pos - origin.to_f64();
+        let map = layer_map_for_output(&output);
         for layer in layers {
             let Some(l) = map.layer_under(*layer, pos) else {
                 continue;
@@ -235,7 +239,7 @@ impl AppState {
             if let Some((surface, loc)) =
                 l.surface_under(pos - geo.loc.to_f64(), WindowSurfaceType::ALL)
             {
-                return Some(((surface, (loc + geo.loc).to_f64()), l.clone()));
+                return Some(((surface, (loc + geo.loc + origin).to_f64()), l.clone()));
             }
         }
         None
@@ -243,7 +247,12 @@ impl AppState {
 
     /// Слои, которые сейчас перехватывают указатель над окнами.
     pub fn upper_layers(&self) -> &'static [Layer] {
-        if self.fullscreen_window().is_some() {
+        if self.fullscreen_window().is_some()
+            && self
+                .fullscreen_rect()
+                .to_f64()
+                .contains(self.pointer_location)
+        {
             &[Layer::Overlay]
         } else {
             &[Layer::Overlay, Layer::Top]
@@ -293,8 +302,12 @@ pub fn layer_elements(
             let Some(geo) = map.layer_geometry(surface) else {
                 continue;
             };
-            let elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
-                surface.render_elements(renderer, geo.loc.to_physical(1), Scale::from(1.0), 1.0);
+            let elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = surface.render_elements(
+                renderer,
+                (geo.loc + output.current_location()).to_physical(1),
+                Scale::from(1.0),
+                1.0,
+            );
             out.extend(elements.into_iter().map(CustomRenderElements::Surface));
         }
     }

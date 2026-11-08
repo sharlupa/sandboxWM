@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub gpu: Option<PathBuf>,
     pub physics: PhysicsConfig,
     pub controls: ControlsConfig,
     /// Режимы гравитации (концепт §1).
@@ -60,6 +61,10 @@ pub struct Config {
     pub workspaces: WorkspacesConfig,
     /// Мышь и игры.
     pub input: InputConfig,
+    pub binds: Vec<CommandBinding>,
+    pub floating_apps: Vec<String>,
+    pub startup: StartupConfig,
+    pub outputs: HashMap<String, OutputConfig>,
 }
 
 impl Config {
@@ -89,6 +94,10 @@ impl Config {
     /// Читает все `*.conf` директории и сливает их потаблично (см. модульную
     /// документацию). Ошибка в одном файле не отменяет остальные.
     fn load_from_dir(dir: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::read_dir(dir, false)
+    }
+
+    fn read_dir(dir: &Path, strict: bool) -> Result<Self, Box<dyn std::error::Error>> {
         let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.path())
@@ -103,6 +112,7 @@ impl Config {
             let text = std::fs::read_to_string(path)?;
             match text.parse::<toml::Table>() {
                 Ok(table) => merge_tables(&mut merged, table),
+                Err(e) if strict => return Err(format!("{}: {e}", path.display()).into()),
                 Err(e) => eprintln!("[config] {} пропущен: {e}", path.display()),
             }
         }
@@ -135,6 +145,49 @@ impl Config {
             p.floor_y = None;
         }
         self.workspaces.count = self.workspaces.count.clamp(1, MAX_WORKSPACES);
+        self.input.repeat_delay = self.input.repeat_delay.clamp(0, 5000);
+        self.input.repeat_rate = self.input.repeat_rate.clamp(0, 200);
+        if !self.input.accel_speed.is_finite() {
+            self.input.accel_speed = 0.0;
+        }
+        self.input.accel_speed = self.input.accel_speed.clamp(-1.0, 1.0);
+        for output in self.outputs.values_mut() {
+            if !output.scale.is_finite() {
+                output.scale = 1.0;
+            }
+            output.scale = output.scale.clamp(0.5, 4.0);
+            if let Some(position) = &mut output.position {
+                for axis in position {
+                    *axis = (*axis).clamp(-100_000, 100_000);
+                }
+            }
+        }
+    }
+
+    pub fn reload() -> Result<Self, Box<dyn std::error::Error>> {
+        let dir = Self::find_config_dir().ok_or("configuration directory not found")?;
+        Self::read_dir(&dir, true)
+    }
+
+    pub fn fingerprint() -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        if let Some(dir) = Self::find_config_dir() {
+            dir.hash(&mut h);
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                let mut files: Vec<_> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|e| e == "conf"))
+                    .collect();
+                files.sort();
+                for path in files {
+                    path.hash(&mut h);
+                    std::fs::read(path).ok().hash(&mut h);
+                }
+            }
+        }
+        h.finish()
     }
 
     fn find_config_dir() -> Option<PathBuf> {
@@ -351,6 +404,8 @@ pub struct ControlsConfig {
     pub gather_windows: String,
     /// Сохранить сессию прямо сейчас.
     pub save_session: String,
+    pub reload: String,
+    pub toggle_floating: String,
 }
 
 impl Default for ControlsConfig {
@@ -382,6 +437,8 @@ impl Default for ControlsConfig {
             restore_window: "z".into(),
             gather_windows: "c".into(),
             save_session: "F5".into(),
+            reload: "F6".into(),
+            toggle_floating: "v".into(),
         }
     }
 }
@@ -493,6 +550,19 @@ impl Default for WorkspacesConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InputConfig {
+    pub layout: String,
+    pub variant: String,
+    pub options: Option<String>,
+    pub model: String,
+    pub rules: String,
+    pub repeat_delay: i32,
+    pub repeat_rate: i32,
+    pub tap_to_click: bool,
+    pub natural_scroll: bool,
+    pub left_handed: bool,
+    pub disable_while_typing: bool,
+    pub accel_speed: f64,
+    pub accel_profile: Option<String>,
     /// Протоколы относительной мыши и захвата указателя
     /// (`zwp_relative_pointer`, `zwp_pointer_constraints`).
     ///
@@ -511,9 +581,65 @@ pub struct InputConfig {
     pub xwayland_pointer_lock: bool,
 }
 
+impl InputConfig {
+    pub fn xkb_config(&self) -> smithay::input::keyboard::XkbConfig<'_> {
+        smithay::input::keyboard::XkbConfig {
+            layout: &self.layout,
+            variant: &self.variant,
+            options: self.options.clone(),
+            model: &self.model,
+            rules: &self.rules,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandBinding {
+    pub key: String,
+    pub command: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StartupConfig {
+    pub commands: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutputConfig {
+    pub mode: String,
+    pub scale: f64,
+    pub position: Option<[i32; 2]>,
+    pub disabled: bool,
+}
+impl Default for OutputConfig {
+    fn default() -> Self {
+        Self {
+            mode: "preferred".into(),
+            scale: 1.0,
+            position: None,
+            disabled: false,
+        }
+    }
+}
+
 impl Default for InputConfig {
     fn default() -> Self {
         Self {
+            layout: String::new(),
+            variant: String::new(),
+            options: None,
+            model: String::new(),
+            rules: String::new(),
+            repeat_delay: 200,
+            repeat_rate: 25,
+            tap_to_click: true,
+            natural_scroll: false,
+            left_handed: false,
+            disable_while_typing: true,
+            accel_speed: 0.0,
+            accel_profile: None,
             pointer_lock: true,
             xwayland_pointer_lock: true,
         }
@@ -960,7 +1086,48 @@ mod tests {
         assert_eq!(cfg.gravity_modes.weightless_gravity_y, 1.0);
         assert_eq!(cfg.gravity_modes.freeze_transition_secs, 2.0);
         assert_eq!(cfg.controls.terminal, "foot");
+        assert!(
+            Config::read_dir(&dir, true).is_err(),
+            "a live reload must reject the entire invalid edit"
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_config_round_trip_and_invalid_device_ranges() {
+        let mut cfg: Config = toml::from_str(
+            r#"
+floating_apps = ["pavucontrol"]
+[[binds]]
+key = "Super+space"
+command = "fuzzel"
+[input]
+layout = "us,ru"
+options = "grp:alt_shift_toggle"
+repeat_rate = -1
+repeat_delay = 99999
+accel_speed = nan
+[outputs."DP-1"]
+mode = "2560x1440@144"
+scale = nan
+position = [-2048, 0]
+"#,
+        )
+        .unwrap();
+        cfg.sanitize();
+        assert_eq!(
+            (
+                cfg.input.repeat_rate,
+                cfg.input.repeat_delay,
+                cfg.input.accel_speed
+            ),
+            (0, 5000, 0.0)
+        );
+        assert_eq!(cfg.outputs["DP-1"].scale, 1.0);
+        assert_eq!(cfg.outputs["DP-1"].position, Some([-2048, 0]));
+        let loaded: Config = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(loaded.binds[0].command, "fuzzel");
+        assert_eq!(loaded.input.layout, "us,ru");
     }
 
     #[test]

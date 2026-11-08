@@ -102,6 +102,10 @@ impl AppState {
                 cwd: pid.and_then(crate::session::process_cwd),
                 pid: pid.unwrap_or(0),
                 size: [size.w, size.h],
+                tiled_floating: self
+                    .floating_windows
+                    .get(window)
+                    .map(|r| [r.loc.x, r.loc.y, r.size.w, r.size.h]),
                 weight: pieces.first().map_or(1.0, |p| phys.piece_weight(p.id)),
                 softness: pieces
                     .iter()
@@ -369,6 +373,15 @@ impl AppState {
         ) else {
             return false;
         };
+        if let Some([x, y, w, h]) = saved.tiled_floating.filter(|r| r[2] > 0 && r[3] > 0) {
+            self.set_tiled_floating(window, true);
+            let rect = Rectangle::new((x, y).into(), (w, h).into());
+            self.floating_windows.insert(
+                window.clone(),
+                crate::floating::fit_geometry(rect, self.floating_area(rect)),
+            );
+            self.place_floating_windows();
+        }
         // Окно было на другом рабочем столе — уезжает туда, тела создаются
         // в мире того стола.
         let ws = self

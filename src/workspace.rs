@@ -25,6 +25,7 @@ use crate::tiling::TileNode;
 pub struct Fullscreen {
     pub window: Window,
     pub restore_size: Size<i32, Logical>,
+    pub output: String,
 }
 
 /// Данные неактивного рабочего стола. Слот активного стола пуст: его
@@ -164,6 +165,9 @@ impl AppState {
 
     /// Super+цифра: перейти на стол `target` (с нуля).
     pub fn switch_workspace(&mut self, target: usize) {
+        if self.locked {
+            return;
+        }
         let current = self.active_workspace;
         if target >= self.workspaces.len() || target == current {
             return;
@@ -302,6 +306,11 @@ impl AppState {
             }
             None => TileNode::Leaf(window.clone()),
         });
+        if self.floating_windows.contains_key(window) {
+            if let Some(tree) = ws.tile_tree.take() {
+                ws.tile_tree = tree.remove(window);
+            }
+        }
         ws.windows.push(window.clone());
         ws.focused = Some(window.clone());
 

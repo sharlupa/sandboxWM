@@ -34,6 +34,56 @@ pub enum TileNode {
 }
 
 impl TileNode {
+    /// Assign subtrees to outputs before splitting within an output. A tile
+    /// never straddles a monitor boundary, including mixed-DPI layouts.
+    pub fn collect_output_rects(
+        &self,
+        areas: &[Rectangle<i32, Logical>],
+        gap: i32,
+        out: &mut Vec<(Window, Rectangle<i32, Logical>)>,
+    ) {
+        if areas.is_empty() {
+            return;
+        }
+        if areas.len() == 1 {
+            self.collect_rects(areas[0], gap, out);
+            return;
+        }
+        match self {
+            Self::Leaf(window) => out.push((window.clone(), shrink(areas[0], gap))),
+            Self::Split { left, right, .. } => {
+                let split = (areas.len() * left.count() / self.count()).clamp(1, areas.len() - 1);
+                left.collect_output_rects(&areas[..split], gap, out);
+                right.collect_output_rects(&areas[split..], gap, out);
+            }
+        }
+    }
+
+    pub fn resize_on_outputs(
+        &mut self,
+        target: &Window,
+        delta: (f64, f64),
+        edges: (bool, bool),
+        areas: &[Rectangle<i32, Logical>],
+    ) -> bool {
+        if areas.is_empty() {
+            return false;
+        }
+        if areas.len() == 1 {
+            return self.resize_target(target, delta.0, delta.1, edges.0, edges.1, areas[0]);
+        }
+        let count = self.count();
+        if let Self::Split { left, right, .. } = self {
+            let split = (areas.len() * left.count() / count).clamp(1, areas.len() - 1);
+            if left.contains(target) {
+                left.resize_on_outputs(target, delta, edges, &areas[..split])
+            } else {
+                right.resize_on_outputs(target, delta, edges, &areas[split..])
+            }
+        } else {
+            false
+        }
+    }
     // ── Queries ─────────────────────────────────────────────────────────────
 
     /// Does this subtree contain `w`?

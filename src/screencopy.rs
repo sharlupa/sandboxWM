@@ -25,7 +25,7 @@ use smithay::backend::allocator::{Buffer as _, Fourcc};
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTarget, GlesTexture};
 use smithay::backend::renderer::{
-    Bind, Blit, Color32F, ExportMem, Offscreen, Texture, TextureFilter,
+    Bind, Blit, Color32F, ExportMem, Offscreen, Texture, TextureFilter, element::RenderElement,
 };
 use smithay::output::Output;
 use smithay::utils::{Buffer, Clock, Monotonic, Physical, Rectangle, Size, Transform};
@@ -40,6 +40,7 @@ use wayland_server::{
     protocol::{wl_buffer::WlBuffer, wl_output::WlOutput, wl_shm},
 };
 
+#[cfg(test)]
 use crate::render::CustomRenderElements;
 
 /// shm-формат, который объявляем клиентам, — как wlroots, один: Xrgb8888.
@@ -85,6 +86,7 @@ pub struct ScreencopyState {
     pub pending_frames: Arc<Mutex<Vec<PendingFrame>>>,
     /// Формат для события `linux_dmabuf`; None — рендерер не рисует в dmabuf.
     dmabuf_format: Option<Fourcc>,
+    locked: bool,
 }
 
 /// Буфер клиента из `copy` / `copy_with_damage`.
@@ -121,6 +123,7 @@ impl ScreencopyState {
             _global: global,
             pending_frames: Arc::new(Mutex::new(Vec::new())),
             dmabuf_format: None,
+            locked: false,
         }
     }
 
@@ -140,6 +143,15 @@ impl ScreencopyState {
         println!("[screencopy] dmabuf-формат: {:?}", self.dmabuf_format);
     }
 
+    pub fn set_locked(&mut self, locked: bool) {
+        self.locked = locked;
+        if locked {
+            for frame in self.frames().drain(..) {
+                frame.frame.failed();
+            }
+        }
+    }
+
     fn frames(&self) -> MutexGuard<'_, Vec<PendingFrame>> {
         self.pending_frames
             .lock()
@@ -155,6 +167,10 @@ impl ScreencopyState {
         overlay_cursor: bool,
         requested_region: Option<RequestedRegion>,
     ) {
+        if self.locked {
+            frame.failed();
+            return;
+        }
         // wl_output может пережить свой Output (монитор отключили), а регион —
         // оказаться целиком за пределами выхода: захватывать нечего.
         let Some(output) = Output::from_resource(wl_output) else {
@@ -465,18 +481,18 @@ impl ScreencopyRenderer {
     ///
     /// Кадры других выходов не трогает. Рендерер после вызова свободен —
     /// можно сразу рисовать основной кадр.
-    pub fn fulfill_pending(
+    pub fn fulfill_pending<E: RenderElement<GlesRenderer>>(
         &mut self,
         renderer: &mut GlesRenderer,
         state: &ScreencopyState,
         output: &Output,
-        elements: &[CustomRenderElements],
+        elements: &[E],
         cursor_elements: usize,
         clear_color: impl Into<Color32F>,
     ) {
         let cursor_elements = cursor_elements.min(elements.len());
         // [без курсора, с курсором]
-        let scenes: [&[CustomRenderElements]; 2] = [&elements[cursor_elements..], elements];
+        let scenes: [&[E]; 2] = [&elements[cursor_elements..], elements];
 
         // Менеджеры, которых больше нет, кадров уже не получат.
         self.damage.retain(|(manager, _), _| manager.is_alive());
@@ -583,10 +599,10 @@ impl ScreencopyRenderer {
     /// Прогоняет трекеры изменений и добавляет новый damage всем менеджерам,
     /// которые его копят. Трекер варианта сцены работает, только пока он
     /// кому-то нужен.
-    fn track_damage(
+    fn track_damage<E: RenderElement<GlesRenderer>>(
         &mut self,
         output: &Output,
-        scenes: &[&[CustomRenderElements]; 2],
+        scenes: &[&[E]; 2],
         frames: &[PendingFrame],
     ) {
         for (variant, scene) in scenes.iter().enumerate() {
@@ -622,12 +638,12 @@ impl ScreencopyRenderer {
 
     /// Рисует `scene` в offscreen-текстуру размером `size` и даёт `read`
     /// прочитать из неё регионы.
-    fn render_offscreen<T>(
+    fn render_offscreen<T, E: RenderElement<GlesRenderer>>(
         &mut self,
         renderer: &mut GlesRenderer,
         size: Size<i32, Physical>,
         scale: f64,
-        scene: &[CustomRenderElements],
+        scene: &[E],
         clear_color: Color32F,
         read: impl FnOnce(&mut GlesRenderer, &GlesTarget<'_>) -> T,
     ) -> Result<T, String> {
@@ -948,10 +964,10 @@ pub(crate) fn headless_renderer() -> Option<GlesRenderer> {
 /// Рисует элементы offscreen тем же путём, что и screencopy, и возвращает
 /// весь кадр плотными RGBA-строками.
 #[cfg(test)]
-pub(crate) fn render_for_tests(
+pub(crate) fn render_for_tests<E: RenderElement<GlesRenderer>>(
     renderer: &mut GlesRenderer,
     size: Size<i32, Physical>,
-    elements: &[CustomRenderElements],
+    elements: &[E],
     clear_color: [f32; 4],
 ) -> Vec<u8> {
     ScreencopyRenderer::new()

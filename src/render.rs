@@ -52,6 +52,116 @@ render_elements! {
     Mesh=crate::mesh_render::MeshElement,
 }
 
+/// Maps a logical desktop scene into one physical output. Geometry is already
+/// physical here, so the damage tracker must not scale it a second time.
+pub struct OutputElement {
+    inner: CustomRenderElements,
+    scale: f64,
+    offset: Point<i32, Physical>,
+}
+
+impl OutputElement {
+    pub fn new(mut inner: CustomRenderElements, scale: f64, origin: Point<i32, Logical>) -> Self {
+        let offset = Point::<f64, Logical>::from((-origin.x as f64, -origin.y as f64))
+            .to_physical_precise_round(scale);
+        let xf = Affine {
+            a: scale,
+            d: scale,
+            e: offset.x as f64,
+            f: offset.y as f64,
+            ..Affine::IDENTITY
+        };
+        // These shaders carry their own screen-space vertex coordinates.
+        match &mut inner {
+            CustomRenderElements::Physics(e) => {
+                e.xf = xf.then_after(&e.xf);
+                e.geometry = map_rect(e.geometry, scale, offset);
+            }
+            CustomRenderElements::Mesh(e) => e.map_output(scale, offset),
+            CustomRenderElements::Overlay(e) => e.map_output(scale, offset),
+            _ => {
+                return Self {
+                    inner,
+                    scale,
+                    offset,
+                };
+            }
+        }
+        Self {
+            inner,
+            scale: 1.0,
+            offset: (0, 0).into(),
+        }
+    }
+}
+
+pub(crate) fn map_rect(
+    rect: Rectangle<i32, Physical>,
+    scale: f64,
+    offset: Point<i32, Physical>,
+) -> Rectangle<i32, Physical> {
+    let mut rect = rect.to_f64().upscale(scale).to_i32_round();
+    rect.loc += offset;
+    rect
+}
+
+impl Element for OutputElement {
+    fn id(&self) -> &Id {
+        self.inner.id()
+    }
+    fn current_commit(&self) -> CommitCounter {
+        self.inner.current_commit()
+    }
+    fn src(&self) -> Rectangle<f64, Buffer> {
+        self.inner.src()
+    }
+    fn geometry(&self, _: Scale<f64>) -> Rectangle<i32, Physical> {
+        map_rect(self.inner.geometry(1.0.into()), self.scale, self.offset)
+    }
+    fn transform(&self) -> Transform {
+        self.inner.transform()
+    }
+    fn damage_since(
+        &self,
+        _: Scale<f64>,
+        commit: Option<CommitCounter>,
+    ) -> DamageSet<i32, Physical> {
+        self.inner
+            .damage_since(1.0.into(), commit)
+            .into_iter()
+            .map(|r| r.to_f64().upscale(self.scale).to_i32_up())
+            .collect()
+    }
+    fn opaque_regions(&self, _: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+        self.inner
+            .opaque_regions(1.0.into())
+            .into_iter()
+            .map(|r| r.to_f64().upscale(self.scale).to_i32_round())
+            .collect()
+    }
+    fn alpha(&self) -> f32 {
+        self.inner.alpha()
+    }
+    fn kind(&self) -> Kind {
+        self.inner.kind()
+    }
+}
+impl RenderElement<GlesRenderer> for OutputElement {
+    fn draw(
+        &self,
+        frame: &mut GlesFrame<'_, '_>,
+        src: Rectangle<f64, Buffer>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        opaque: &[Rectangle<i32, Physical>],
+    ) -> Result<(), GlesError> {
+        self.inner.draw(frame, src, dst, damage, opaque)
+    }
+    fn underlying_storage(&self, renderer: &mut GlesRenderer) -> Option<UnderlyingStorage<'_>> {
+        self.inner.underlying_storage(renderer)
+    }
+}
+
 /// Аффинное преобразование 2D: `x' = a·x + c·y + e`, `y' = b·x + d·y + f`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Affine {
@@ -858,6 +968,9 @@ fn tiling_window_elements(
 ) -> Vec<CustomRenderElements> {
     let mut out = Vec::new();
     for window in state.space.elements().rev() {
+        if state.is_fullscreen(window) {
+            continue;
+        }
         let Some(geo) = state.space.element_geometry(window) else {
             continue;
         };
@@ -899,21 +1012,54 @@ pub fn frame_elements(
 ) -> Vec<CustomRenderElements> {
     use crate::layer_shell::layer_elements;
     use smithay::wayland::shell::wlr_layer::Layer;
+    if state.locked {
+        let mut elements = Vec::new();
+        if let Some(surface) = state.lock_surface_for(output) {
+            elements.extend(
+                render_elements_from_surface_tree(
+                    renderer,
+                    surface.wl_surface(),
+                    output.current_location().to_physical(1),
+                    1.0,
+                    1.0,
+                    Kind::Unspecified,
+                )
+                .into_iter()
+                .map(CustomRenderElements::Surface),
+            );
+        }
+        return elements;
+    }
     // Полноэкранное окно: только оно, его X11-меню и слой overlay — поверх
     // чёрной подложки, как в niri. Альфа буфера игры тогда ни на что не
     // влияет: игры пишут в неё что попало (Source — служебные значения, у
     // оружия в руках тоже), и раньше сквозь кадр проступал цвет фона — игра
     // выглядела светлее, а оружие в TF2 чернело. Непрозрачное окно подложку
     // закрывает целиком, и она не мешает выводу буфера прямо на экран.
-    if let Some(window) = state.fullscreen_window() {
+    if let Some(window) = state
+        .fullscreen_window()
+        .filter(|_| state.fullscreen_rect() == state.output_geometry(output))
+    {
         let mut elements = layer_elements(renderer, output, &[Layer::Overlay]);
         elements.extend(override_redirect_elements(renderer, state));
-        elements.extend(window_elements(renderer, &window, (0, 0).into(), None));
-        let size = state.output_size();
+        elements.extend(window_elements(
+            renderer,
+            &window,
+            state.fullscreen_rect().loc,
+            None,
+        ));
+        let rect = state.fullscreen_rect();
+        let size = rect.size;
         let backdrop = &mut state.render_cache.backdrop;
         backdrop.update(size, [0.0, 0.0, 0.0, 1.0]);
         elements.push(CustomRenderElements::Solid(
-            SolidColorRenderElement::from_buffer(backdrop, (0, 0), 1.0, 1.0, Kind::Unspecified),
+            SolidColorRenderElement::from_buffer(
+                backdrop,
+                rect.loc.to_physical(1),
+                1.0,
+                1.0,
+                Kind::Unspecified,
+            ),
         ));
         return elements;
     }
@@ -943,7 +1089,21 @@ pub const HIDDEN_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from
 /// Discord под игрой рисовали бы невидимые кадры на полной частоте и делили
 /// бы с ней GPU.
 pub fn send_frames<T: Into<std::time::Duration> + Copy>(state: &AppState, output: &Output, now: T) {
-    let fullscreen = state.fullscreen_window();
+    if state.locked {
+        if let Some(surface) = state.lock_surface_for(output) {
+            smithay::desktop::utils::send_frames_surface_tree(
+                surface.wl_surface(),
+                output,
+                now,
+                Some(std::time::Duration::ZERO),
+                |_, _| Some(output.clone()),
+            );
+        }
+        return;
+    }
+    let fullscreen = state
+        .fullscreen_window()
+        .filter(|_| state.fullscreen_rect() == state.output_geometry(output));
     for window in state.space.elements() {
         // Над полноэкранным окном видны только X11-меню и всплывашки (OR).
         let hidden = fullscreen.as_ref().is_some_and(|fs| {

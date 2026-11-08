@@ -259,8 +259,9 @@ impl AppState {
     pub fn tile_rects(&self) -> HashMap<Window, Rectangle<i32, Logical>> {
         let mut rects = Vec::new();
         if let Some(tree) = &self.tile_tree {
-            tree.collect_rects(self.tiling_area(), crate::layout::GAPS_IN, &mut rects);
+            tree.collect_output_rects(&self.tiling_areas(), crate::layout::GAPS_IN, &mut rects);
         }
+        rects.extend(self.floating_windows.iter().map(|(w, r)| (w.clone(), *r)));
         rects.into_iter().collect()
     }
 
@@ -331,6 +332,7 @@ impl AppState {
 
     /// Сбрасывает незавершённые drag/spin/инструменты.
     pub fn cancel_interactions(&mut self) {
+        self.floating_drag = None;
         if let Some(phys) = self.physics.as_mut() {
             phys.drag_end();
             phys.set_spin(None);

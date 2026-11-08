@@ -2,17 +2,22 @@ pub mod backend_drm;
 pub mod config;
 pub mod cursor;
 pub mod ext_workspace;
+pub mod floating;
 pub mod focus;
 pub mod fullscreen;
 pub mod handlers;
 pub mod input;
+pub mod ipc;
 pub mod layer_shell;
 pub mod layout;
+pub mod lock;
 pub mod mesh_render;
 pub mod output_manager;
+pub mod outputs;
 pub mod overlay;
 pub mod physics;
 pub mod render;
+pub mod runtime;
 pub mod sandbox;
 pub mod screencopy;
 pub mod session;
@@ -34,6 +39,10 @@ use std::sync::Arc;
 use crate::state::{AppState, ClientState};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "msg") {
+        return crate::ipc::client(&args[1..]);
+    }
     install_panic_hook();
 
     // Определяем, где запущены: в TTY или в графической сессии
@@ -46,6 +55,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let display_handle = display.handle();
 
     let mut state = AppState::new(display_handle.clone(), loop_handle.clone());
+
+    let _ipc = crate::ipc::start(&state)?;
 
     // Winit-бэкенд инициализируем ДО подмены WAYLAND_DISPLAY: иначе winit
     // подключается как клиент к нашему же (ещё не обслуживаемому) сокету и
@@ -150,8 +161,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // XWayland: встроенный X-сервер для X11-приложений (Steam, старые игры).
     // Steam — X11-клиент: без X-сервера он падает с "XOpenDisplay failed".
-    if let Err(e) = crate::xwm::spawn_xwayland(&loop_handle, &display_handle) {
-        eprintln!("[xwayland] не удалось запустить Xwayland: {e}");
+    match crate::xwm::spawn_xwayland(&loop_handle, &display_handle) {
+        Ok(token) => state.xwayland_source = Some(token),
+        Err(e) => {
+            eprintln!("[xwayland] не удалось запустить Xwayland: {e}");
+            state.xwayland_retry =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+        }
     }
 
     if in_tty {
@@ -285,12 +301,14 @@ fn run_winit(
     // Явная синхронизация и во вложенном режиме — на render node той же GPU.
     if let Ok(Some(node)) = &render_node {
         if let Some(path) = node.dev_path() {
-            match std::fs::OpenOptions::new().read(true).write(true).open(&path) {
-                Ok(file) => state.enable_explicit_sync(
-                    smithay::backend::drm::DrmDeviceFd::new(smithay::utils::DeviceFd::from(
-                        std::os::fd::OwnedFd::from(file),
-                    )),
-                ),
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+            {
+                Ok(file) => state.enable_explicit_sync(smithay::backend::drm::DrmDeviceFd::new(
+                    smithay::utils::DeviceFd::from(std::os::fd::OwnedFd::from(file)),
+                )),
                 Err(e) => eprintln!("[sync] не открыть {}: {e}", path.display()),
             }
         }
@@ -446,6 +464,8 @@ fn run_winit(
         event_loop.dispatch(std::time::Duration::from_millis(16), &mut state)?;
         display.dispatch_clients(&mut state)?;
         state.flush_pointer_refresh();
+        state.maintenance();
+        state.start_programs();
         display.flush_clients()?;
         // Redraw в winit приходит только при изменениях — автосохранение
         // проверяем и в простое.

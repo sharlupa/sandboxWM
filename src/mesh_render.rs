@@ -193,6 +193,18 @@ pub struct MeshElement {
 }
 
 impl MeshElement {
+    pub fn map_output(&mut self, scale: f64, offset: Point<i32, Physical>) {
+        for vertex in &mut self.positions {
+            vertex[0] = vertex[0] * scale as f32 + offset.x as f32;
+            vertex[1] = vertex[1] * scale as f32 + offset.y as f32;
+        }
+        self.geometry = crate::render::map_rect(self.geometry, scale, offset);
+        self.damage_history = self
+            .damage_history
+            .iter()
+            .map(|r| crate::render::map_rect(*r, scale, offset))
+            .collect();
+    }
     /// Сетку проверяем сразу: лишние вершины без texcoord отбрасываются,
     /// треугольники с индексами за пределами массива — тоже (иначе GPU читал
     /// бы чужую память).
@@ -1195,6 +1207,53 @@ mod tests {
             .get::<MeshProgramCache>()
             .map(|c| c.0.get());
         assert!(matches!(slot, Some(ProgramSlot::Ready(_))), "{slot:?}");
+    }
+
+    #[test]
+    fn mixed_dpi_output_maps_mesh_and_overlay_pixels() {
+        let _lock = gl_lock();
+        let Some(mut renderer) = headless_renderer() else {
+            return;
+        };
+        let texture = import_pattern(&mut renderer, false);
+        let mesh = quad(&texture, 132.0, 44.0, 64.0, 48.0, 1.0);
+        let mut geometry = crate::overlay::OverlayGeometry::new();
+        geometry.segment([112.0, 32.0], [124.0, 32.0], 8.0, [1.0, 0.0, 0.0, 1.0]);
+        let overlay =
+            crate::overlay::OverlayElement::new(Id::new(), CommitCounter::default(), geometry)
+                .unwrap();
+        let elements = [
+            crate::render::OutputElement::new(
+                crate::render::CustomRenderElements::Mesh(mesh),
+                1.5,
+                (100, 20).into(),
+            ),
+            crate::render::OutputElement::new(
+                crate::render::CustomRenderElements::Overlay(overlay),
+                1.5,
+                (100, 20).into(),
+            ),
+        ];
+        // The output damage tracker supplies scale 1.5 too. OutputElement must
+        // keep physical coordinates unchanged instead of scaling them twice.
+        assert_eq!(elements[0].geometry(1.5.into()).loc, (48, 36).into());
+        let bytes = crate::screencopy::render_for_tests(
+            &mut renderer,
+            (192, 144).into(),
+            &elements,
+            [0.0, 0.0, 0.0, 1.0],
+        );
+        let image = Image {
+            w: 192,
+            h: 144,
+            data: bytes,
+        };
+        assert_eq!(image.px(55, 42), RED);
+        assert_eq!(image.px(130, 42), GREEN);
+        assert_eq!(image.px(55, 100), BLUE);
+        assert_eq!(image.px(130, 100), WHITE);
+        assert_eq!(image.px(24, 18), RED);
+        assert_eq!(image.px(5, 5), BLACK);
     }
 
     #[test]

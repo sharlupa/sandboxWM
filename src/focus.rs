@@ -150,6 +150,9 @@ impl KeyboardTarget<AppState> for KeyboardFocusTarget {
 impl AppState {
     /// Set keyboard focus to a specific normal toplevel window.
     pub fn focus_window(&mut self, window: &Window) {
+        if self.locked {
+            return;
+        }
         // X11 override-redirect windows (Steam/CEF menus, tooltips and
         // notifications) manage their own focus/grabs. Treating them as normal
         // toplevels generates FocusOut before ButtonPress and makes clicks pass
@@ -176,6 +179,17 @@ impl AppState {
         // Raise visually first, then mirror the complete order to X11. Raising
         // just the target with X11Wm::raise_window loses CEF popup ordering.
         self.space.raise_element(window, true);
+        if self.layout_mode == crate::state::LayoutMode::Tiling && self.fullscreen.is_none() {
+            let floating: Vec<_> = self
+                .space
+                .elements()
+                .filter(|w| self.floating_windows.contains_key(*w))
+                .cloned()
+                .collect();
+            for window in floating {
+                self.space.raise_element(&window, false);
+            }
+        }
         if already_focused {
             self.sync_x11_stacking();
             self.needs_render = true;
