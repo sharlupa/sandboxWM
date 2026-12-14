@@ -132,6 +132,7 @@ pub struct SoftMesh {
     active: bool,
     settled: bool,
     rest_generation: u64,
+    goal_hull: Vec<[f32; 2]>,
 }
 
 /// Нагрузка на окно без её постоянной части: сетку деформируют удары,
@@ -380,6 +381,7 @@ impl SoftMesh {
             active: false,
             settled: true,
             rest_generation: 0,
+            goal_hull: Vec::new(),
         };
         mesh.build_topology();
         mesh.reset();
@@ -608,6 +610,7 @@ impl SoftMesh {
         for c in &mut self.cells {
             c.area = Self::quad_area(&self.goal, c.q);
         }
+        self.goal_hull = convex_hull(&self.goal);
     }
 
     #[inline]
@@ -704,7 +707,7 @@ impl SoftMesh {
         });
         // Сетка не выходит за свою целевую форму: без захвата это форма
         // покоя, по которой построен коллайдер окна.
-        let hull = convex_hull(&self.goal);
+        let hull = &self.goal_hull;
         let mut touched = false;
         let dv = clamp_len(scale(accel, h), max_dv);
         let lin_disp = scale(dv, h);

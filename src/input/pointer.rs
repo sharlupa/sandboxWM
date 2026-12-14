@@ -54,6 +54,10 @@ pub(super) fn pointer_moved(
         return;
     };
     if debug_pointer() {
+        let fs = state
+            .output_at(state.pointer_location)
+            .and_then(|o| state.fullscreen_on_output(&o))
+            .is_some();
         eprintln!(
             "[pointer] move delta=({:.1},{:.1}) at=({:.0},{:.0}) focus={:?} constraint={} fullscreen={}",
             delta.x,
@@ -62,7 +66,7 @@ pub(super) fn pointer_moved(
             state.pointer_location.y,
             ptr.current_focus().map(|s| s.id().protocol_id()),
             constraints::describe(&ptr),
-            state.fullscreen_window().is_some()
+            fs
         );
     }
     let relative = (delta != Point::default() || delta_unaccel != Point::default()).then_some(
@@ -83,8 +87,10 @@ pub(super) fn pointer_moved(
             return;
         }
         Some(Active::Confined(rect)) => {
-            target.x = target.x.clamp(rect.loc.x, rect.loc.x + rect.size.w - 1.0);
-            target.y = target.y.clamp(rect.loc.y, rect.loc.y + rect.size.h - 1.0);
+            let max_x = (rect.loc.x + rect.size.w - 1.0).max(rect.loc.x);
+            let max_y = (rect.loc.y + rect.size.h - 1.0).max(rect.loc.y);
+            target.x = target.x.clamp(rect.loc.x, max_x);
+            target.y = target.y.clamp(rect.loc.y, max_y);
         }
         None => {}
     }
@@ -122,23 +128,36 @@ fn move_pointer(
     if state.floating_motion(pos) {
         return false;
     }
-    // Полноэкранное окно получает указатель как есть.
-    if state.fullscreen_window().is_none() {
-        match state.layout_mode {
+    let out = state.output_at(pos);
+    let ws_idx = out
+        .as_ref()
+        .and_then(|o| state.workspace_for_output(&o.name()))
+        .unwrap_or(state.active_workspace);
+    let fs_on_out = out.as_ref().and_then(|o| state.fullscreen_on_output(o));
+    // Fullscreen window receives pointer as-is (even if workspace mode is Physics/Tiling).
+    if fs_on_out.is_none() {
+        let mode = state.with_workspace(ws_idx, |s| s.layout_mode);
+        match mode {
             LayoutMode::Physics => {
-                // Удержание средней кнопки двигает камеру как схваченный холст.
-                if state.physics_camera_pan_update(pos.x, pos.y) {
-                    return false;
-                }
-                state.tool_motion(pos.x, pos.y);
-                state.soft_grab_update(pos.x, pos.y);
-                if state.dragging {
-                    state.needs_render = true;
-                }
-                if state.dragging || state.tool_active() || state.soft_grab_active() {
-                    // Пока тащим окно или работаем инструментом, ховер клиентам не нужен.
-                    send_motion(state, None, pos, serial, time);
-                    return true;
+                let ate = state.with_workspace(ws_idx, |state| {
+                    // Удержание средней кнопки двигает камеру как схваченный холст.
+                    if state.physics_camera_pan_update(pos.x, pos.y) {
+                        return Some(false);
+                    }
+                    state.tool_motion(pos.x, pos.y);
+                    state.soft_grab_update(pos.x, pos.y);
+                    if state.dragging {
+                        state.needs_render = true;
+                    }
+                    if state.dragging || state.tool_active() || state.soft_grab_active() {
+                        // Пока тащим окно или работаем инструментом, ховер клиентам не нужен.
+                        send_motion(state, None, pos, serial, time);
+                        return Some(true);
+                    }
+                    None
+                });
+                if let Some(res) = ate {
+                    return res;
                 }
             }
             LayoutMode::Tiling => {
@@ -148,7 +167,24 @@ fn move_pointer(
             }
         }
     }
-    let (focus, location, _) = pointer_focus(state, pos.x, pos.y);
+    let (focus, location, hovered_win) = pointer_focus(state, pos.x, pos.y);
+    if state.config.general.focus_follows_mouse
+        && !wm_pointer_interaction(state)
+        && !pointer_grabbed(state)
+        && !state.exclusive_layer_focus()
+    {
+        if let Some(ref w) = hovered_win
+            && !w.x11_surface().is_some_and(|x| x.is_override_redirect())
+            && state.get_focused_window().as_ref() != Some(w)
+        {
+            state.focus_window(w);
+        } else if hovered_win.is_none()
+            && let Some(ref o) = out
+        {
+            state.focused_output = Some(o.name());
+            state.select_workspace_slot(ws_idx);
+        }
+    }
     send_motion(state, focus, location, serial, time);
     true
 }
@@ -167,17 +203,23 @@ fn tile_resize_motion(state: &mut AppState, pos: Point<f64, Logical>) -> bool {
     if dx.abs() < 1.0 && dy.abs() < 1.0 {
         return true;
     }
-    let areas = state.tiling_areas();
-    if let Some(mut tree) = state.tile_tree.take() {
-        if tree.resize_on_outputs(&resize_win, (dx, dy), (drag_left, drag_top), &areas) {
-            state.resize_start_ptr = Some((pos.x, pos.y));
-            // Раскладка — раз в кадр через layout_dirty, а не на каждое
-            // событие мыши (100–1000 Гц).
-            state.layout_dirty = true;
-            state.needs_render = true;
+    let resize_ws = state.workspace_of_window(&resize_win);
+    let area = state
+        .output_for_workspace(resize_ws)
+        .map(|o| state.tiling_area_for_output(&o))
+        .unwrap_or_else(|| state.tiling_area());
+    state.with_workspace(resize_ws, |state| {
+        if let Some(mut tree) = state.tile_tree.take() {
+            if tree.resize_target(&resize_win, dx, dy, drag_left, drag_top, area) {
+                state.resize_start_ptr = Some((pos.x, pos.y));
+                // Раскладка — раз в кадр через layout_dirty, а не на каждое
+                // событие мыши (100–1000 Гц).
+                state.layout_dirty = true;
+                state.needs_render = true;
+            }
+            state.tile_tree = Some(tree);
         }
-        state.tile_tree = Some(tree);
-    }
+    });
     true
 }
 
@@ -218,6 +260,15 @@ fn send_motion(
         return false;
     }
     reset_cursor_over_desktop(state, focus.is_none());
+    if !same_surface
+        && matches!(
+            state.cursor_status,
+            smithay::input::pointer::CursorImageStatus::Hidden
+        )
+    {
+        state.cursor_status = smithay::input::pointer::CursorImageStatus::default_named();
+        state.needs_render = true;
+    }
     let activation = focus.as_ref().and_then(|(surface, origin)| {
         constraints::on_enter(state, &ptr, surface, *origin, location)
     });
@@ -380,40 +431,71 @@ pub(crate) fn pointer_focus(
     // Кнопка зажата над панелью — до отпускания всё идёт панели.
     if state.pointer_on_layer && !state.forwarded_buttons.is_empty() {
         let focus = state
-            .layer_surface_under(pos, state.upper_layers())
+            .layer_surface_under(pos, state.upper_layers(pos))
             .map(|(focus, _)| focus);
         return (focus, pos, None);
     }
     if state.forwarded_buttons.is_empty() {
-        if let Some((focus, _)) = state.layer_surface_under(pos, state.upper_layers()) {
+        if let Some((focus, _)) = state.layer_surface_under(pos, state.upper_layers(pos)) {
             return (Some(focus), pos, None);
         }
     }
-    let (focus, location, window) = if let Some(window) = state
-        .fullscreen_window()
-        .filter(|_| state.fullscreen_rect().to_f64().contains(pos))
-    {
-        let render_loc = (state.fullscreen_rect().loc - window.geometry().loc).to_f64();
-        // X11-окно растянуто на весь экран ещё до первого буфера, а игра
-        // может захватить мышь сразу после map: указатель — на нём, как
-        // только окно связано со своей поверхностью.
-        let focus = window
-            .surface_under(pos - render_loc, WindowSurfaceType::ALL)
-            .map(|(surface, loc)| (surface, render_loc + loc.to_f64()))
-            .or_else(|| {
-                let surface = window.x11_surface()?.wl_surface()?;
-                Some((surface, render_loc))
-            });
-        (focus, pos, Some(window))
-    } else if state.layout_mode == LayoutMode::Physics {
-        let (focus, location) = physics_pointer_focus(state, x, y);
-        let window = state.physics_pointer_target(x, y).map(|(t, _)| t.window);
-        (focus, location, window)
+    let out = state.output_at(pos);
+    let ws_idx = out
+        .as_ref()
+        .and_then(|o| state.workspace_for_output(&o.name()))
+        .unwrap_or(state.active_workspace);
+    let fs_window = out
+        .as_ref()
+        .and_then(|o| state.fullscreen_on_output(o))
+        .filter(|fs| state.fullscreen_rect_for(fs).to_f64().contains(pos));
+
+    let (focus, location, window) = if let Some(window) = fs_window {
+        // OR menus and transient/modal dialogs stay above the fullscreen window.
+        let mut hit = None;
+        for w in state.space.elements().rev() {
+            let is_or = w.x11_surface().is_some_and(|x| x.is_override_redirect());
+            let is_child = crate::focus::is_transient_child_of(w, &window);
+            if !is_or && !is_child {
+                continue;
+            }
+            let Some(loc) = state.space.element_location(w) else {
+                continue;
+            };
+            let render_loc = (loc - w.geometry().loc).to_f64();
+            if let Some((surface, sloc)) = w.surface_under(pos - render_loc, WindowSurfaceType::ALL)
+            {
+                hit = Some((Some((surface, render_loc + sloc.to_f64())), pos, Some(w.clone())));
+                break;
+            }
+        }
+        if let Some(found) = hit {
+            found
+        } else {
+            let render_loc = (state.fullscreen_rect_for(&window).loc - window.geometry().loc).to_f64();
+            // X11-окно растянуто на весь экран ещё до первого буфера, а игра
+            // может захватить мышь сразу после map: указатель — на нём, как
+            // только окно связано со своей поверхностью.
+            let focus = window
+                .surface_under(pos - render_loc, WindowSurfaceType::ALL)
+                .map(|(surface, loc)| (surface, render_loc + loc.to_f64()))
+                .or_else(|| {
+                    let surface = window.x11_surface()?.wl_surface()?;
+                    Some((surface, render_loc))
+                });
+            (focus, pos, Some(window))
+        }
+    } else if state.with_workspace(ws_idx, |s| s.layout_mode) == LayoutMode::Physics {
+        state.with_workspace(ws_idx, |state| {
+            let (focus, location) = physics_pointer_focus(state, x, y);
+            let window = state.physics_pointer_target(x, y).map(|(t, _)| t.window);
+            (focus, location, window)
+        })
     } else {
-        match tiling_focus(state, pos) {
+        state.with_workspace(ws_idx, |state| match tiling_focus(state, pos, ws_idx) {
             Some((focus, window)) => (Some(focus), pos, Some(window)),
             None => (None, pos, None),
-        }
+        })
     };
     if focus.is_none() && window.is_none() && state.forwarded_buttons.is_empty() {
         // Над пустым столом — фоновые слои (виджеты рабочего стола).
@@ -429,16 +511,24 @@ pub(crate) fn pointer_focus(
 /// Поверхность и окно под точкой в тайлинге (координаты Space = экранные).
 /// Окно ловит указатель только внутри своего тайла (больший тайла клиент
 /// обрезан по нему), попапы — где угодно.
-fn tiling_focus(state: &AppState, pos: Point<f64, Logical>) -> Option<(FocusSurface, Window)> {
+fn tiling_focus(
+    state: &AppState,
+    pos: Point<f64, Logical>,
+    ws_idx: usize,
+) -> Option<(FocusSurface, Window)> {
     for window in state.space.elements().rev() {
+        let is_or = window
+            .x11_surface()
+            .is_some_and(|x| x.is_override_redirect());
+        if !is_or && state.workspace_of_window(window) != ws_idx {
+            continue;
+        }
         let Some(loc) = state.space.element_location(window) else {
             continue;
         };
         let render_loc = (loc - window.geometry().loc).to_f64();
-        let is_or = window
-            .x11_surface()
-            .is_some_and(|x| x.is_override_redirect());
         let in_tile = is_or
+            || state.floating_windows.contains_key(window)
             || state
                 .tile_rect(window)
                 .is_none_or(|r| r.to_f64().contains(pos));
@@ -459,21 +549,40 @@ fn tiling_focus(state: &AppState, pos: Point<f64, Logical>) -> Option<(FocusSurf
 
 pub(super) fn handle_pointer_axis(
     state: &mut AppState,
-    horizontal: f64,
-    vertical: f64,
+    horizontal: Option<f64>,
+    vertical: Option<f64>,
     horizontal_discrete: Option<f64>,
     vertical_discrete: Option<f64>,
     source: AxisSource,
     time: u32,
 ) {
+    let factor = state.config.input.scroll_factor;
+    let v_scroll = vertical
+        .or_else(|| vertical_discrete.map(|v| v / 120.0 * 15.0))
+        .map(|v| v * factor);
+    let h_scroll = horizontal
+        .or_else(|| horizontal_discrete.map(|v| v / 120.0 * 15.0))
+        .map(|h| h * factor);
+
+    let axis_out = state.output_at(state.pointer_location);
+    let axis_ws = axis_out
+        .as_ref()
+        .and_then(|o| state.workspace_for_output(&o.name()))
+        .unwrap_or(state.active_workspace);
+    let axis_fs = axis_out
+        .as_ref()
+        .and_then(|o| state.fullscreen_on_output(o));
     // Super+колесо в физическом режиме — зум камеры к курсору, клиенту не шлём.
     if !state.locked
-        && state.layout_mode == LayoutMode::Physics
-        && state.fullscreen_window().is_none()
+        && state.with_workspace(axis_ws, |s| s.layout_mode) == LayoutMode::Physics
+        && axis_fs.is_none()
         && super_held(state)
-        && vertical != 0.0
+        && let Some(v) = v_scroll
+        && v != 0.0
     {
-        state.zoom_camera(if vertical < 0.0 { 1.1 } else { 1.0 / 1.1 });
+        state.with_workspace(axis_ws, |state| {
+            state.zoom_camera(if v < 0.0 { 1.1 } else { 1.0 / 1.1 });
+        });
         return;
     }
 
@@ -482,23 +591,32 @@ pub(super) fn handle_pointer_axis(
     };
 
     let mut frame = AxisFrame::new(time).source(source);
+    let stoppable = matches!(source, AxisSource::Finger | AxisSource::Continuous);
 
-    if horizontal != 0.0 {
-        frame = frame.value(Axis::Horizontal, horizontal);
-        if let Some(discrete) = horizontal_discrete {
-            frame = frame.v120(Axis::Horizontal, discrete as i32);
-        }
-    } else if source == AxisSource::Finger {
+    if let Some(h) = h_scroll
+        && h != 0.0
+    {
+        frame = frame.value(Axis::Horizontal, h);
+    } else if stoppable && horizontal == Some(0.0) {
         frame = frame.stop(Axis::Horizontal);
     }
+    if let Some(discrete) = horizontal_discrete
+        && discrete != 0.0
+    {
+        frame = frame.v120(Axis::Horizontal, discrete.round() as i32);
+    }
 
-    if vertical != 0.0 {
-        frame = frame.value(Axis::Vertical, vertical);
-        if let Some(discrete) = vertical_discrete {
-            frame = frame.v120(Axis::Vertical, discrete as i32);
-        }
-    } else if source == AxisSource::Finger {
+    if let Some(v) = v_scroll
+        && v != 0.0
+    {
+        frame = frame.value(Axis::Vertical, v);
+    } else if stoppable && vertical == Some(0.0) {
         frame = frame.stop(Axis::Vertical);
+    }
+    if let Some(discrete) = vertical_discrete
+        && discrete != 0.0
+    {
+        frame = frame.v120(Axis::Vertical, discrete.round() as i32);
     }
 
     ptr.axis(state, frame);
@@ -532,23 +650,59 @@ pub(super) fn handle_pointer_button(
         return;
     }
     let pos = state.pointer_location;
+    let out = state.output_at(pos);
+    let ws_idx = out
+        .as_ref()
+        .and_then(|o| state.workspace_for_output(&o.name()))
+        .unwrap_or(state.active_workspace);
+    let mode = state.with_workspace(ws_idx, |s| s.layout_mode);
+    let fs_on_out = out.as_ref().and_then(|o| state.fullscreen_on_output(o));
+
     if btn_state == ButtonState::Released
         && state.floating_drag.is_some()
         && (button == BTN_LEFT || button == 273)
     {
         state.floating_drag = None;
+        state.cursor_status = smithay::input::pointer::CursorImageStatus::default_named();
         state.queue_pointer_refresh();
+        state.needs_render = true;
         return;
     }
-    if state.layout_mode == LayoutMode::Tiling
+    if mode == LayoutMode::Tiling
+        && fs_on_out.is_none()
         && btn_state == ButtonState::Pressed
         && super_held(state)
         && (button == BTN_LEFT || button == 273)
     {
-        if let Some((_, window)) = tiling_focus(state, pos) {
+        if let Some((_, window)) = state.with_workspace(ws_idx, |s| tiling_focus(s, pos, ws_idx))
+        {
             if let Some(rect) = state.floating_windows.get(&window).copied() {
+                let drag_mode = if button == 273 {
+                    let rel_x = (pos.x - rect.loc.x as f64) / rect.size.w.max(1) as f64;
+                    let rel_y = (pos.y - rect.loc.y as f64) / rect.size.h.max(1) as f64;
+                    crate::state::FloatingDragMode::Resize {
+                        left: rel_x < 0.5,
+                        top: rel_y < 0.5,
+                    }
+                } else {
+                    crate::state::FloatingDragMode::Move
+                };
+                let icon = match drag_mode {
+                    crate::state::FloatingDragMode::Move => {
+                        smithay::input::pointer::CursorIcon::Grabbing
+                    }
+                    crate::state::FloatingDragMode::Resize { left, top } => {
+                        if left == top {
+                            smithay::input::pointer::CursorIcon::NwseResize
+                        } else {
+                            smithay::input::pointer::CursorIcon::NeswResize
+                        }
+                    }
+                };
                 state.focus_window(&window);
-                state.floating_drag = Some((window, pos, rect, button == 273));
+                state.floating_drag = Some((window, pos, rect, drag_mode));
+                state.cursor_status = smithay::input::pointer::CursorImageStatus::Named(icon);
+                state.needs_render = true;
                 return;
             }
         }
@@ -569,7 +723,7 @@ pub(super) fn handle_pointer_button(
         // Панель, лаунчер, уведомление (layer-shell) — клик им, без
         // инструментов и перетаскиваний WM.
         if state.forwarded_buttons.is_empty() || state.pointer_on_layer {
-            if let Some((_, layer)) = state.layer_surface_under(pos, state.upper_layers()) {
+            if let Some((_, layer)) = state.layer_surface_under(pos, state.upper_layers(pos)) {
                 if state.forwarded_buttons.is_empty() {
                     state.pointer_on_layer = true;
                     state.pointer_grab_target = None;
@@ -582,33 +736,35 @@ pub(super) fn handle_pointer_button(
                 return;
             }
         }
-        // Полноэкранное окно (игра) получает все кнопки как есть.
-        if state.fullscreen_window().is_some() {
+        // Fullscreen window receives all buttons as-is on that output.
+        if fs_on_out.is_some() {
             forward_button(state, button, btn_state, serial, time_msec, true);
             state.forwarded_buttons.insert(button);
             return;
         }
     }
 
-    if state.layout_mode == LayoutMode::Physics {
+    if mode == LayoutMode::Physics {
         // Средняя кнопка панорамирует камеру.
         if button == BTN_MIDDLE {
             if pressed {
-                state.physics_camera_pan_begin(pos.x, pos.y);
+                state.with_workspace(ws_idx, |s| s.physics_camera_pan_begin(pos.x, pos.y));
             } else {
-                state.physics_camera_pan_end();
+                state.with_workspace(ws_idx, |s| s.physics_camera_pan_end());
             }
             state.needs_render = true;
             return;
         }
         // Активный инструмент забирает клики себе.
-        if state.tool_button(button, pressed, pos.x, pos.y) {
+        if state.with_workspace(ws_idx, |s| s.tool_button(button, pressed, pos.x, pos.y)) {
             return;
         }
         if !pressed {
             // Отпускание кнопки, нажатие которой съел WM (drag, захват края).
-            state.physics_drag_end();
-            state.soft_grab_end();
+            state.with_workspace(ws_idx, |s| {
+                s.physics_drag_end();
+                s.soft_grab_end();
+            });
             return;
         }
         if button == BTN_LEFT && super_down {
@@ -619,10 +775,12 @@ pub(super) fn handle_pointer_button(
                 .unwrap_or(false);
             // Super+Shift+ЛКМ — тянуть мягкое окно за край (жёсткое не
             // мнётся и просто тащится); Super+ЛКМ — схватить и тащить окно.
-            let grabbed = shift
-                .then(|| state.soft_grab_begin(pos.x, pos.y))
-                .flatten()
-                .or_else(|| state.physics_drag_begin(pos.x, pos.y));
+            let grabbed = state.with_workspace(ws_idx, |s| {
+                shift
+                    .then(|| s.soft_grab_begin(pos.x, pos.y))
+                    .flatten()
+                    .or_else(|| s.physics_drag_begin(pos.x, pos.y))
+            });
             if let Some(win) = grabbed {
                 state.focus_window(&win);
                 state.needs_render = true;
@@ -630,7 +788,9 @@ pub(super) fn handle_pointer_button(
             }
         }
         if state.forwarded_buttons.is_empty() {
-            state.pointer_grab_target = state.physics_pointer_target(pos.x, pos.y).map(|(t, _)| t);
+            state.pointer_grab_target = state.with_workspace(ws_idx, |s| {
+                s.physics_pointer_target(pos.x, pos.y).map(|(t, _)| t)
+            });
         }
         forward_button(state, button, btn_state, serial, time_msec, true);
         state.forwarded_buttons.insert(button);
@@ -647,17 +807,28 @@ pub(super) fn handle_pointer_button(
 
     // Super + Left Mouse Button → start tile resize (TILING ONLY)
     if button == BTN_LEFT && super_down {
-        if let Some((_, win)) = tiling_focus(state, pos) {
+        if let Some((_, win)) = state.with_workspace(ws_idx, |s| tiling_focus(s, pos, ws_idx)) {
             let geo = state
-                .tile_rect(&win)
+                .with_workspace(ws_idx, |s| s.tile_rect(&win))
                 .or_else(|| state.space.element_geometry(&win))
                 .unwrap_or_default();
             // Квадрант клика решает, какие края двигать.
             let rel_x = (pos.x - geo.loc.x as f64) / geo.size.w.max(1) as f64;
             let rel_y = (pos.y - geo.loc.y as f64) / geo.size.h.max(1) as f64;
+            state.focus_window(&win);
             state.resize_window = Some(win);
             state.resize_start_ptr = Some((pos.x, pos.y));
-            state.resize_edges = Some((rel_x < 0.5, rel_y < 0.5));
+            let left = rel_x < 0.5;
+            let top = rel_y < 0.5;
+            state.resize_edges = Some((left, top));
+            state.cursor_status = smithay::input::pointer::CursorImageStatus::Named(
+                if left == top {
+                    smithay::input::pointer::CursorIcon::NwseResize
+                } else {
+                    smithay::input::pointer::CursorIcon::NeswResize
+                },
+            );
+            state.needs_render = true;
         }
         return;
     }
@@ -682,12 +853,31 @@ fn forward_button(
     focus_on_press: bool,
 ) {
     let pos = state.pointer_location;
+    let was_grabbed = state
+        .seat
+        .get_pointer()
+        .is_some_and(|p| p.is_grabbed());
     let (focus, location, window) = pointer_focus(state, pos.x, pos.y);
-    send_motion(state, focus, location, serial, time);
-    if focus_on_press && btn_state == ButtonState::Pressed {
-        click_focus(state, window);
+    send_motion(state, focus.clone(), location, serial, time);
+    if focus_on_press && btn_state == ButtonState::Pressed && !was_grabbed {
+        if window.is_none()
+            && focus.is_some()
+            && let Some((_, layer)) =
+                state.layer_surface_under(pos, &[Layer::Bottom, Layer::Background])
+            && layer.can_receive_keyboard_focus()
+        {
+            state.focus_layer(&layer);
+        } else {
+            click_focus(state, window);
+        }
     }
     send_button(state, button, btn_state, serial, time);
+    if was_grabbed {
+        state.popup_manager.cleanup();
+        if !state.seat.get_pointer().is_some_and(|p| p.is_grabbed()) {
+            state.queue_pointer_refresh();
+        }
+    }
 }
 
 /// Фокус по клику (без лишних переключений для X11-попапов).
@@ -706,6 +896,12 @@ fn click_focus(state: &mut AppState, window: Option<Window>) {
             }
         }
         None => {
+            if let Some(out) = state.output_at(state.pointer_location) {
+                state.focused_output = Some(out.name());
+                if let Some(ws_idx) = state.workspace_for_output(&out.name()) {
+                    state.select_workspace_slot(ws_idx);
+                }
+            }
             // Клик в пустоту снимает фокус (кроме активного popup-grab).
             let grabbed = state
                 .seat
@@ -713,6 +909,7 @@ fn click_focus(state: &mut AppState, window: Option<Window>) {
                 .map(|k| k.is_grabbed())
                 .unwrap_or(false);
             if !grabbed {
+                state.deactivate_all_windows();
                 let serial = SERIAL_COUNTER.next_serial();
                 if let Some(kbd) = state.seat.get_keyboard() {
                     kbd.set_focus(state, None, serial);
@@ -745,5 +942,39 @@ fn send_button(
         // превращают клик в выделение.
         ptr.frame(state);
         state.needs_render = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v120_wheel_without_amount_zooms_physics_camera() {
+        let display = smithay::reexports::wayland_server::Display::<AppState>::new().unwrap();
+        let event_loop = smithay::reexports::calloop::EventLoop::<AppState>::try_new().unwrap();
+        let mut state = AppState::new_for_backend(display.handle(), event_loop.handle(), false);
+        state.layout_mode = LayoutMode::Physics;
+        // Hold Super on seat keyboard.
+        let kbd = state.seat.get_keyboard().unwrap();
+        let _ = kbd.input::<(), _>(
+            &mut state,
+            (125u32 + 8).into(), // KEY_LEFTMETA
+            smithay::backend::input::KeyState::Pressed,
+            SERIAL_COUNTER.next_serial(),
+            0,
+            |_, _, _| smithay::input::keyboard::FilterResult::Forward,
+        );
+        let zoom_before = state.camera_zoom;
+        handle_pointer_axis(
+            &mut state,
+            None,
+            None,
+            None,
+            Some(-120.0),
+            AxisSource::Wheel,
+            10,
+        );
+        assert!(state.camera_zoom > zoom_before);
     }
 }

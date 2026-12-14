@@ -26,7 +26,7 @@
 | §6 Обратное проецирование ввода | ✅ | Клики и выделение текста проходят через поворот, масштаб, разрез и деформацию сетки |
 | §7 Слайсинг окна ножом | ✅ | `Super+X`, провести поперёк окна; части — кадры одного буфера, приложение работает целиком |
 
-Кроме концепта: рабочие столы (по умолчанию 5, у каждого свой тайлинг/физика), окна на весь экран в обоих режимах (игры: relative-pointer и pointer-constraints для захвата мыши), панели через wlr-layer-shell (waybar, swaybg, mako, wofi) и ext-workspace (модуль waybar `ext/workspaces`), XWayland (Steam, Discord и другие X11-клиенты), DMA-BUF, wlr-screencopy (OBS через xdg-desktop-portal-wlr), wlr-output-management (только чтение), буфер обмена и primary selection, `wp_viewporter`, серверные декорации, VT-переключение, рендер по требованию.
+Кроме концепта: независимые рабочие столы на каждый монитор (по умолчанию 5, у каждого свой BSP-тайлинг/физика и fullscreen), плавающие окна и диалоги (`xdg-dialog-v1`), панели через `wlr-layer-shell`, `ext-workspace-v1` (модуль waybar `ext/workspaces`), `zwlr-foreign-toplevel-management-v1` и `ext-foreign-toplevel-list-v1`, XWayland с буфером обмена / primary selection и `xwayland-keyboard-grab`, DMA-BUF, `wlr-screencopy`, `wlr-output-management` (чтение и настройка выходов), `zwlr-output-power-management-v1` (DPMS), `zwlr-gamma-control-manager-v1`, `text-input-v3` + `input-method-v2` (IME), `cursor-shape-v1`, `xdg-activation-v1`, `xdg-foreign`, `wp_viewporter`, `single-pixel-buffer`, `alpha-modifier`, `pointer-gestures`, `presentation-time`, `keyboard-shortcuts-inhibit`, серверные декорации, VT-переключение, рендер по требованию.
 
 ## Управление
 
@@ -40,18 +40,24 @@ clipboard/primary selection между X11 и Wayland, `wl-clipboard`/менед
 
 - `Super+V` — обычный floating ↔ тайл. `Super+ЛКМ` перемещает плавающее
   окно, `Super+ПКМ` меняет его размер. Это отдельный режим от невесомости.
-- `sandboxWM msg outputs` / `sandboxWM msg windows` — состояние выходов/окон;
-  `msg reload`, `msg workspace 2`, `msg floating`, `msg fullscreen`, `msg quit`.
-- `config/input.conf` — раскладка, переключение языков, повтор, тачпад и мышь.
-- `config/desktop.conf` — примеры `[[binds]]`, `[startup]`, `floating_apps`
-  и `[outputs."DP-1"]` с режимом, масштабом и положением.
+- `sandboxWM check [--config <PATH>]` — проверка конфигурации без запуска WM.
+- `sandboxWM msg outputs` / `msg windows` / `msg workspaces` — состояние выходов/окон/столов;
+  `msg reload`, `msg workspace 2`, `msg move-workspace 2`, `msg focus left|next`,
+  `msg mode tiling|physics|toggle`, `msg dpms on|off|toggle [OUT]`,
+  `msg floating`, `msg fullscreen`, `msg close`, `msg quit`.
+- `config/config.toml` — единый конфиг (секции `[input]`, `[appearance]`,
+  `[workspaces]`, `[tiling]`, `[physics]`, `[session]`, `[cursor]`, `[env]`,
+  `[startup]`, `[outputs.*]`, `[[binds]]`, `[[window_rules]]` и директива
+  `include = [...]`).
 
 Нативный DRM-бэкенд поддерживает несколько выходов **одной выбранной GPU**,
-hotplug и дробный масштаб. Тайлы не пересекают границы мониторов; рабочие
-столы пока общие для всех выходов. `gpu = "/dev/dri/card1"` позволяет выбрать
-устройство перед запуском; перенос рендера между разными GPU не реализован.
-Изменение выходов задаётся в конфиге; `wlr-output-management` пока остаётся
-интерфейсом только для чтения.
+hotplug и дробный масштаб. У каждого монитора свой активный рабочий стол,
+независимое BSP-дерево и отдельный fullscreen; тайлы не пересекают границы
+мониторов. `gpu = "/dev/dri/card1"` позволяет выбрать устройство перед запуском;
+перенос рендера между разными GPU не реализован. Выходы настраиваются как в
+конфиге (`[outputs."DP-1"]`), так и динамически через `wlr-output-management`
+(`wlr-randr`, `kanshi`), питание — через `zwlr-output-power-management-v1` и
+`msg dpms`, гамма (`gammastep`/`wlsunset`) — через `zwlr-gamma-control-manager-v1`.
 
 В нативной сессии реализованы `ext-session-lock`, `ext-idle-notify` и
 idle-inhibit: можно использовать `swaylock`/`hyprlock` и `swayidle`.
@@ -65,8 +71,7 @@ idle-inhibit: можно использовать `swaylock`/`hyprlock` и `sway
 `sandboxwm-session`, `.desktop` и конфиг порталов. Это явная установка
 в `PREFIX` (по умолчанию `/usr/local`), её выполняет пользователь.
 Необходимые внешние панели, locker, портал, PipeWire и агент polkit
-по-прежнему устанавливаются отдельно. Примеры автозапуска приведены
-в `config/desktop.conf`; команды запускаются один раз после готовности выхода.
+по-прежнему устанавливаются отдельно. Примеры автозапуска запускаются один раз после готовности выхода (примеры есть в `config/config.toml`).
 
 Изменение `gpu`, числа рабочих столов и настройки pointer-lock требует
 перезапуска. Параметры уже созданных физических тел/материалов также
@@ -130,34 +135,36 @@ headless Weston и вложенный sandboxWM, проверяет реальн
 Нужны Rust (edition 2024) и системные библиотеки: `libwayland`, `libxkbcommon`, `libinput`, `libudev`, `libseat`, `libgbm`, `libEGL`/`libGLESv2`, `libdrm`; для X11-приложений — `Xwayland`.
 
 ```sh
+# NixOS / Nix
+nix-shell --run "cargo build --release --locked"
+# или через flake:
+nix build
+
 # Debian/Ubuntu
 sudo apt install libudev-dev libinput-dev libseat-dev libgbm-dev libegl-dev \
     libwayland-dev libxkbcommon-dev libdrm-dev libgles-dev xwayland
 
-cargo build --release
-./target/release/sandboxWM
+cargo build --release --locked
+./target/release/sandboxWM --help
 ```
 
-Режим выбирается автоматически: без `WAYLAND_DISPLAY` и `DISPLAY` (запуск из TTY) — нативный DRM/KMS через libseat; иначе — вложенное окно Winit внутри текущей сессии.
+Режим выбирается автоматически: без `WAYLAND_DISPLAY` и `DISPLAY` (запуск из TTY) — нативный DRM/KMS через libseat; иначе — вложенное окно Winit внутри текущей сессии. `sandboxWM -c path/to/config.toml` задаёт файл конфига или устаревшую `*.conf`-директорию, `sandboxWM check` проверяет конфигурацию.
 
-Тесты: `cargo test`. GL-тесты mesh-рендера используют программный EGL (Mesa llvmpipe) и пропускаются, если его нет.
+Тесты: `cargo test --locked`. GL-тесты mesh-рендера используют программный EGL (Mesa llvmpipe) и пропускаются, если его нет.
 
 ## Конфигурация
 
-Первая найденная директория: `$SANDBOXWM_CONFIG`, `$XDG_CONFIG_HOME/sandboxWM/`, `~/.config/sandboxWM/`, `./config/`. Все `*.conf` в ней — TOML, сливаются потаблично: секцию можно продолжить в другом файле, а сломанный файл пропускается с сообщением и не обнуляет остальные.
+Первый найденный источник: `$SANDBOXWM_CONFIG` (файл `config.toml` или директория с `config.toml`/`*.conf`), `$XDG_CONFIG_HOME/sandboxWM/config.toml`, `~/.config/sandboxWM/config.toml`, `./config/config.toml` (при отсутствии `config.toml` поддерживаются и каталоги с legacy `*.conf`).
 
-| Файл | Секции |
-|---|---|
-| `sandboxWM.conf` | `[physics]` (гравитация, пол, плотность, трение, зум…), `[controls]` |
-| `gravity.conf` | `[gravity_modes]`: длительность перехода, невесомость |
-| `drawing.conf` | `[drawing]`, `[materials.steel/glue/trampoline/rope]` |
-| `joints.conf` | `[joints.weld/spring/rope]` |
-| `softbody.conf` | `[soft_body]`: мягкость, сплющивание, пластичность, желе, сетка, обратное проецирование |
-| `slicing.conf` | `[slicing]` |
-| `session.conf` | `[session]`: автосохранение, путь, формат TOML/JSON, перезапуск приложений |
-| `window.conf` | `[window_props]` и overrides по app_id: `[window_props.apps."org.gnome.Nautilus"] weight = 2.0, softness = 0.3, floating = true` |
-| `rendering.conf` | `[rendering]`: цвет фона, обводка окон (толщина, цвет обычных и активного) |
-| `workspaces.conf` | `[workspaces]`: `count` — число рабочих столов (1–32, по умолчанию 5) |
+Основной файл — [`config/config.toml`](./config/config.toml), где можно подключать дополнительные файлы через `include = [...]` и описывать:
+- `[input]`, `[input.devices.*]` — раскладки XKB, клавиши смены языка, повтор, настройки тачпада и мыши;
+- `[cursor]`, `[env]`, `[startup]` — тема/размер курсора, переменные окружения и автозапуск;
+- `[appearance]` / `[rendering]` — цвета фона и рамок (обычные, активные, плавающие), толщина обводки;
+- `[workspaces]`, `[tiling]` — число и имена столов, `gaps`, `default_split_ratio`, `focus_follows_mouse`, `smart_gaps`;
+- `[outputs.*]` — режим, масштаб, позиция и `disabled` для каждого монитора;
+- `[[binds]]` — сочетания клавиш для `action` или `exec`;
+- `[[window_rules]]` — правила по `app_id` / `title` / `xwayland` (`floating`, `workspace`, `weight`, `softness`, `body`, `opacity`);
+- `[physics]`, `[gravity_modes]`, `[drawing]`, `[materials.*]`, `[joints.*]`, `[soft_body]`, `[slicing]`, `[session]` — параметры 2D-физики, мягких тел и сохранения сессии.
 
 Сессия хранит все рабочие столы (окна возвращаются на свои столы) и по умолчанию лежит в `$XDG_STATE_HOME/sandboxWM/session.toml` (рядом — `.bak`), лог паник — в `$XDG_STATE_HOME/sandboxWM/panic.log`.
 
@@ -223,7 +230,8 @@ default=wlr;gtk
 
 ## Известные ограничения
 
-- Один монитор; масштаб 1 (HiDPI-буферы рисуются уменьшенными).
+- Несколько мониторов поддерживаются на **одной выбранной GPU** (`gpu = "/dev/dri/card..."`); рендер между разными GPU не реализован.
+- Вложенная Winit-сессия работает одним окном без аппаратного `ext-session-lock` и без физического DRM DPMS/gamma.
 - Деформированное мягкое окно рисуется по снимку и перерисовывает свой bounding box каждый кадр, пока колеблется.
 - Перезапуск приложений из сессии работает для обычных процессов; сложные (Steam, CEF-обёртки, Snap после обновления) могут не подняться из своего argv.
 

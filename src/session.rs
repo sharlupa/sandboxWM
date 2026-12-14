@@ -25,10 +25,10 @@ use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -277,7 +277,7 @@ impl SessionFormat {
 /// раскрывается; путь-директория (`…/` или существующая папка) → файл внутри.
 /// Иначе `$XDG_STATE_HOME/sandboxWM/session.<ext>`, иначе
 /// `~/.local/state/sandboxWM/session.<ext>`.
-pub fn session_path(configured: &str, format: SessionFormat) -> PathBuf {
+pub fn session_path(configured: &str, format: SessionFormat) -> Option<PathBuf> {
     resolve_session_path(
         configured,
         format,
@@ -292,30 +292,32 @@ fn resolve_session_path(
     format: SessionFormat,
     xdg_state: Option<&str>,
     home: Option<&str>,
-) -> PathBuf {
+) -> Option<PathBuf> {
     let file_name = format!("session.{}", format.extension());
 
     let configured = configured.trim();
     if !configured.is_empty() {
         let expanded = expand_tilde(configured, home);
         if configured.ends_with('/') || expanded.is_dir() {
-            return expanded.join(file_name);
+            return Some(expanded.join(file_name));
         }
-        return expanded;
+        return Some(expanded);
     }
 
     // XDG Base Directory: относительный путь в XDG_* надо игнорировать.
     if let Some(state) = xdg_state.filter(|s| Path::new(s).is_absolute()) {
-        return Path::new(state).join("sandboxWM").join(file_name);
+        return Some(Path::new(state).join("sandboxWM").join(file_name));
     }
     if let Some(home) = home {
-        return Path::new(home)
-            .join(".local")
-            .join("state")
-            .join("sandboxWM")
-            .join(file_name);
+        return Some(
+            Path::new(home)
+                .join(".local")
+                .join("state")
+                .join("sandboxWM")
+                .join(file_name),
+        );
     }
-    std::env::temp_dir().join("sandboxWM").join(file_name)
+    None
 }
 
 fn expand_tilde(path: &str, home: Option<&str>) -> PathBuf {
@@ -369,7 +371,21 @@ pub fn write(path: &Path, format: SessionFormat, text: &str) -> io::Result<()> {
         Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
         _ => PathBuf::from("."),
     };
-    fs::create_dir_all(&dir)?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let dir_meta = fs::symlink_metadata(&dir)?;
+    let uid = smithay::reexports::rustix::process::getuid().as_raw();
+    if !dir_meta.is_dir() || dir_meta.uid() != uid || (dir_meta.mode() & 0o002) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "небезопасная директория для файла сессии: {}",
+                dir.display()
+            ),
+        ));
+    }
 
     let tmp = tmp_path(&dir, &file_name.to_string_lossy());
     if let Err(e) = write_synced(&tmp, text.as_bytes()) {
@@ -502,8 +518,7 @@ fn tmp_path(dir: &Path, file_name: &str) -> PathBuf {
 fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut f = fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(path)?;
     f.write_all(bytes)?;
@@ -717,6 +732,17 @@ pub fn validate(data: &mut SessionData) -> ValidationReport {
             }
         }
         data.joints.push(joint);
+    }
+
+    for ws in &mut data.workspaces {
+        ws.workspaces.clear();
+        let sub = validate(ws);
+        r.dropped_windows += sub.dropped_windows;
+        r.dropped_pieces += sub.dropped_pieces;
+        r.dropped_lines += sub.dropped_lines;
+        r.dropped_points += sub.dropped_points;
+        r.dropped_joints += sub.dropped_joints;
+        r.fixed_values += sub.fixed_values;
     }
 
     r
@@ -1143,7 +1169,7 @@ pub fn relaunch_commands(data: &SessionData) -> Vec<(Vec<String>, Option<String>
 /// stdin/stdout/stderr → /dev/null, `WAYLAND_DISPLAY` наш (`DISPLAY`
 /// наследуется — XWayland-окна и X11-модули Electron). Несуществующая `cwd` →
 /// `$HOME`. Завершившийся процесс подбирается фоновым потоком (без зомби).
-pub fn spawn(argv: &[String], cwd: Option<&str>, wayland_display: &str) -> io::Result<()> {
+pub fn spawn(argv: &[String], cwd: Option<&str>, wayland_display: &str) -> io::Result<Child> {
     let Some((program, args)) = argv.split_first().filter(|(p, _)| !p.is_empty()) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1169,13 +1195,7 @@ pub fn spawn(argv: &[String], cwd: Option<&str>, wayland_display: &str) -> io::R
         cmd.current_dir(dir);
     }
 
-    let mut child = cmd.spawn()?;
-    let _ = std::thread::Builder::new()
-        .name("session-reap".into())
-        .spawn(move || {
-            let _ = child.wait();
-        });
-    Ok(())
+    cmd.spawn()
 }
 
 // ── Автосохранение ─────────────────────────────────────────────────
@@ -1868,24 +1888,21 @@ mod tests {
         let json = SessionFormat::Json;
         assert_eq!(
             resolve_session_path("~/s/my.toml", toml, Some("/state"), Some("/h")),
-            PathBuf::from("/h/s/my.toml")
+            Some(PathBuf::from("/h/s/my.toml"))
         );
         assert_eq!(
             resolve_session_path("/abs/dir/", json, None, Some("/h")),
-            PathBuf::from("/abs/dir/session.json")
+            Some(PathBuf::from("/abs/dir/session.json"))
         );
         assert_eq!(
             resolve_session_path("  ", json, Some("/state"), Some("/h")),
-            PathBuf::from("/state/sandboxWM/session.json")
+            Some(PathBuf::from("/state/sandboxWM/session.json"))
         );
         assert_eq!(
             resolve_session_path("", toml, Some("relative"), Some("/h")),
-            PathBuf::from("/h/.local/state/sandboxWM/session.toml")
+            Some(PathBuf::from("/h/.local/state/sandboxWM/session.toml"))
         );
-        assert_eq!(
-            resolve_session_path("", toml, None, None),
-            std::env::temp_dir().join("sandboxWM").join("session.toml")
-        );
+        assert_eq!(resolve_session_path("", toml, None, None), None);
         assert_eq!(
             backup_path(Path::new("/a/session.toml")),
             PathBuf::from("/a/session.toml.bak")
@@ -1946,6 +1963,7 @@ mod tests {
         assert!(spawn(&[], None, "wayland-test").is_err());
         assert!(spawn(&argv(&[""]), None, "wayland-test").is_err());
         assert!(spawn(&argv(&["/nonexistent/sandboxwm-binary"]), None, "w").is_err());
-        assert!(spawn(&argv(&["true"]), Some("/nonexistent-dir"), "wayland-test").is_ok());
+        let mut child = spawn(&argv(&["true"]), Some("/nonexistent-dir"), "wayland-test").unwrap();
+        assert!(child.wait().unwrap().success());
     }
 }

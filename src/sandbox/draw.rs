@@ -100,17 +100,21 @@ impl AppState {
         };
         let cam = self.camera_offset;
         let zoom = self.camera_zoom;
-        let screen = self.output_size();
+        let desk = self.desktop_geometry();
+        let min_x = desk.loc.x as f32;
+        let max_x = (desk.loc.x + desk.size.w) as f32;
+        let min_y = desk.loc.y as f32;
+        let max_y = (desk.loc.y + desk.size.h) as f32;
         let materials = &self.config.materials;
 
         if self.config.physics.floor_visible {
             let color = crate::config::parse_color(&self.config.physics.floor_color);
             let y = ((phys.floor_y() as f64 - cam.1) * zoom) as f32;
             let thickness = (4.0 * zoom as f32).max(1.5);
-            if y > -thickness && y < screen.h as f32 {
+            if y > min_y - thickness && y < max_y {
                 floor.segment(
-                    [-10.0, y + thickness * 0.5],
-                    [screen.w as f32 + 10.0, y + thickness * 0.5],
+                    [min_x - 10.0, y + thickness * 0.5],
+                    [max_x + 10.0, y + thickness * 0.5],
                     thickness,
                     color,
                 );
@@ -121,12 +125,13 @@ impl AppState {
                 // миру и едут вместе с камерой; всё это один draw call.
                 const STEP: f64 = 40.0;
                 let radius = (3.0 * zoom as f32).max(1.0);
-                let first = (cam.0 / STEP).floor() as i64 - 1;
-                let count = (screen.w as f64 / zoom / STEP).ceil() as i64 + 3;
+                let world_x0 = desk.loc.x as f64 / zoom + cam.0;
+                let first = (world_x0 / STEP).floor() as i64 - 1;
+                let count = (desk.size.w as f64 / zoom / STEP).ceil() as i64 + 3;
                 for row in 0..2 {
                     let wy = phys.floor_y() as f64 + 23.0 + row as f64 * 20.0;
                     let sy = ((wy - cam.1) * zoom) as f32;
-                    if sy < -radius || sy > screen.h as f32 + radius {
+                    if sy < min_y - radius || sy > max_y + radius {
                         continue;
                     }
                     let shift = if row == 1 { STEP * 0.5 } else { 0.0 };

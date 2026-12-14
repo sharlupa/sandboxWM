@@ -60,9 +60,15 @@ impl AppState {
         if let Some((x, y)) = drag_target {
             phys.drag_update(v2(x, y));
         }
+        let phys_dt = phys.dt();
         let steps = phys.advance(elapsed as f32);
         let mut moving = phys.any_moving() || spin.is_some();
-        moving |= self.step_soft(elapsed as f32);
+        let soft_dt = if steps > 0 {
+            steps as f32 * phys_dt
+        } else {
+            elapsed as f32
+        };
+        moving |= self.step_soft(soft_dt);
 
         // Плавная камера (Lerp).
         let lerp = self.config.physics.camera_lerp.clamp(0.01, 1.0);
@@ -136,10 +142,10 @@ impl AppState {
             // указатель к своему экрану, мировые координаты рвут клики CEF.
             if let Some(x11) = window.x11_surface() {
                 let (ox, oy) = xf.apply(0.0, 0.0);
-                let target = Rectangle::new(
-                    (ox.round() as i32, oy.round() as i32).into(),
-                    window.geometry().size,
-                );
+                let sz = window.geometry().size;
+                let w = ((sz.w as f64 * self.camera_zoom).round() as i32).max(1);
+                let h = ((sz.h as f64 * self.camera_zoom).round() as i32).max(1);
+                let target = Rectangle::new((ox.round() as i32, oy.round() as i32).into(), (w, h).into());
                 if x11.geometry() != target {
                     let _ = x11.configure(target);
                 }

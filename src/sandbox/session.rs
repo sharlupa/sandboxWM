@@ -17,19 +17,9 @@ impl AppState {
     /// Снимок всех рабочих столов для сохранения: верхний уровень — первый
     /// стол, остальные — в `workspaces` (пустые столы в тайлинге не пишутся).
     pub fn session_snapshot(&mut self) -> crate::session::SessionData {
-        let active_windows: Vec<Window> = self
-            .space
-            .elements()
-            .filter(|w| !Self::is_override_redirect(w))
-            .cloned()
-            .collect();
         let mut blocks = Vec::new();
         for idx in 0..self.workspaces.len().max(1) {
-            let windows = if idx == self.active_workspace {
-                active_windows.clone()
-            } else {
-                self.workspaces[idx].windows.clone()
-            };
+            let windows = self.workspace_windows(idx);
             let mut block = self.with_workspace(idx, |s| s.workspace_snapshot(&windows));
             block.workspace = idx;
             blocks.push(block);
@@ -128,10 +118,21 @@ impl AppState {
                 });
             }
             if saved.pieces.is_empty() {
-                // Окно ещё не было в физике: центр — его место в тайлинге.
-                let geo = self.space.element_geometry(window).unwrap_or_default();
+                // Окно ещё не было в физике: центр — его место в тайлинге/floating (включая скрытые столы).
+                let geo = self
+                    .space
+                    .element_geometry(window)
+                    .or_else(|| self.floating_windows.get(window).copied())
+                    .or_else(|| self.tile_rect(window))
+                    .unwrap_or_default();
+                let sz = if geo.size.w > 0 && geo.size.h > 0 {
+                    saved.size = [geo.size.w, geo.size.h];
+                    geo.size
+                } else {
+                    size
+                };
                 saved.pieces.push(SavedPiece {
-                    rect: [0.0, 0.0, size.w as f64, size.h as f64],
+                    rect: [0.0, 0.0, sz.w as f64, sz.h as f64],
                     center: [
                         geo.loc.x as f32 + geo.size.w as f32 * 0.5,
                         geo.loc.y as f32 + geo.size.h as f32 * 0.5,
@@ -176,12 +177,10 @@ impl AppState {
         data
     }
 
-    fn session_file(&self) -> (std::path::PathBuf, crate::session::SessionFormat) {
+    fn session_file(&self) -> Option<(std::path::PathBuf, crate::session::SessionFormat)> {
         let format = crate::session::SessionFormat::from_config(&self.config.session.format);
-        (
-            crate::session::session_path(&self.config.session.save_path, format),
-            format,
-        )
+        crate::session::session_path(&self.config.session.save_path, format)
+            .map(|p| (p, format))
     }
 
     /// Сохраняет сессию (выход, автосохранение, Super+F5).
@@ -190,8 +189,10 @@ impl AppState {
         if !self.config.session.enabled {
             return;
         }
+        let Some((path, format)) = self.session_file() else {
+            return;
+        };
         let data = self.session_snapshot();
-        let (path, format) = self.session_file();
         if let Some(a) = self.autosave.as_mut() {
             a.finish();
         }
@@ -211,8 +212,10 @@ impl AppState {
     /// Автосохранение по таймеру: снимок и текст — здесь, запись на диск — в
     /// фоне и только если сессия изменилась.
     fn autosave_session(&mut self) {
+        let Some((path, format)) = self.session_file() else {
+            return;
+        };
         let data = self.session_snapshot();
-        let (path, format) = self.session_file();
         let text = match crate::session::encode(&data, format) {
             Ok(text) => text,
             Err(e) => {
@@ -259,7 +262,9 @@ impl AppState {
                 Instant::now(),
             ));
         }
-        let (path, format) = self.session_file();
+        let Some((path, format)) = self.session_file() else {
+            return;
+        };
         let Some(data) = crate::session::load(&path, format) else {
             return;
         };
@@ -352,8 +357,9 @@ impl AppState {
         self.relaunch_deadline = None;
         let display = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
         for (argv, cwd) in std::mem::take(&mut self.pending_relaunch) {
-            if let Err(e) = crate::session::spawn(&argv, cwd.as_deref(), &display) {
-                eprintln!("[session] не удалось запустить {argv:?}: {e}");
+            match crate::session::spawn(&argv, cwd.as_deref(), &display) {
+                Ok(child) => self.children.push(child),
+                Err(e) => eprintln!("[session] не удалось запустить {argv:?}: {e}"),
             }
         }
     }
@@ -431,7 +437,12 @@ impl AppState {
         let mut ids = Vec::new();
         for p in &saved.pieces {
             if !(p.center[0].is_finite() && p.center[1].is_finite()) {
-                ids.clear();
+                for id in ids.drain(..) {
+                    if let Some(phys) = self.physics.as_mut() {
+                        phys.remove_piece(id);
+                    }
+                    self.pieces.retain(|piece| piece.id != id);
+                }
                 break;
             }
             let rect = Rectangle::new(

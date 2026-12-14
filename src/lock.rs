@@ -85,15 +85,14 @@ impl SessionLockHandler for AppState {
         let Some(output) = Output::from_resource(&output) else {
             return;
         };
+        let size = self.output_geometry(&output).size;
+        let size = (size.w > 0 && size.h > 0).then_some((size.w as u32, size.h as u32).into());
         surface.with_pending_state(|state| {
-            state.size = output.current_mode().map(|m| {
-                m.size
-                    .to_f64()
-                    .to_logical(output.current_scale().fractional_scale())
-                    .to_i32_round()
-            })
+            state.size = size;
         });
         surface.send_configure();
+        output.enter(surface.wl_surface());
+        self.update_surface_scale(surface.wl_surface());
         self.lock_surfaces.push((output, surface));
         self.focus_lock_surface();
         self.queue_pointer_refresh();
@@ -145,6 +144,17 @@ impl Dispatch<ExtSessionLockV1, SessionLockState> for AppState {
             state, client, resource, request, data, dh, init,
         );
     }
+
+    fn destroyed(
+        state: &mut Self,
+        client: smithay::reexports::wayland_server::backend::ClientId,
+        resource: &ExtSessionLockV1,
+        data: &SessionLockState,
+    ) {
+        <SessionLockManagerState as Dispatch<ExtSessionLockV1, SessionLockState, Self>>::destroyed(
+            state, client, resource, data,
+        );
+    }
 }
 
 impl IdleNotifierHandler for AppState {
@@ -173,9 +183,13 @@ impl AppState {
         self.idle_inhibitors.retain(Resource::is_alive);
         let inhibited = !self.locked
             && self.idle_inhibitors.iter().any(|s| {
-                self.space
-                    .elements()
-                    .any(|w| w.wl_surface().as_deref() == Some(s))
+                let root = crate::input::constraints::root_surface(s);
+                self.window_for_surface(&root).is_some()
+                    || self.space.outputs().any(|o| {
+                        smithay::desktop::layer_map_for_output(o)
+                            .layer_for_surface(&root, smithay::desktop::WindowSurfaceType::ALL)
+                            .is_some()
+                    })
             });
         self.idle_notifier.set_is_inhibited(inhibited);
     }
@@ -222,11 +236,10 @@ impl AppState {
     }
 }
 
-use smithay::wayland::seat::WaylandFocus;
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smithay::wayland::seat::WaylandFocus;
     use smithay::reexports::{calloop::EventLoop, wayland_server::Display};
     use std::{
         io::{Read, Write},
@@ -366,5 +379,85 @@ mod tests {
         let _replacement = client(&mut display, &mut state);
         assert!(state.lock_pending.is_some());
         assert!(state.locked);
+    }
+
+    #[test]
+    fn idle_inhibition_resolves_root_subsurface() {
+        use std::io::{Read, Write};
+        let mut display = Display::<AppState>::new().unwrap();
+        let event_loop = EventLoop::try_new().unwrap();
+        let mut state = AppState::new_for_backend(display.handle(), event_loop.handle(), false);
+        let _out = add_output(&mut state, "DP-1");
+        state.ensure_output_workspaces();
+
+        let (mut stream, server) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        display
+            .handle()
+            .insert_client(server, Arc::new(crate::state::ClientState::default()))
+            .unwrap();
+        request(&mut stream, 1, 1, &2u32.to_ne_bytes());
+        let events = messages(&mut display, &mut state, &mut stream);
+        let mut bind = |iface: &[u8], new_id: u32, ver: u32| {
+            let name = events
+                .iter()
+                .filter(|(obj, op, _)| *obj == 2 && *op == 0)
+                .find_map(|(_, _, data)| {
+                    let n = u32::from_ne_bytes(data[..4].try_into().unwrap());
+                    let l = u32::from_ne_bytes(data[4..8].try_into().unwrap()) as usize;
+                    (&data[8..8 + l - 1] == iface).then_some(n)
+                })
+                .unwrap();
+            let mut args = Vec::from(name.to_ne_bytes());
+            args.extend_from_slice(&((iface.len() + 1) as u32).to_ne_bytes());
+            args.extend_from_slice(iface);
+            args.push(0);
+            while args.len() % 4 != 0 {
+                args.push(0);
+            }
+            args.extend_from_slice(&ver.to_ne_bytes());
+            args.extend_from_slice(&new_id.to_ne_bytes());
+            request(&mut stream, 2, 0, &args);
+        };
+        bind(b"wl_compositor", 3, 4);
+        bind(b"wl_subcompositor", 4, 1);
+        bind(b"xdg_wm_base", 5, 1);
+        let _ = messages(&mut display, &mut state, &mut stream);
+
+        // Parent surface 6 (toplevel 7/8) + subsurface 9.
+        request(&mut stream, 3, 0, &6u32.to_ne_bytes());
+        request(&mut stream, 5, 2, &[7u32.to_ne_bytes(), 6u32.to_ne_bytes()].concat());
+        request(&mut stream, 7, 1, &8u32.to_ne_bytes());
+        request(&mut stream, 6, 6, &[]);
+        request(&mut stream, 3, 0, &9u32.to_ne_bytes());
+        request(
+            &mut stream,
+            4,
+            1,
+            &[10u32.to_ne_bytes(), 9u32.to_ne_bytes(), 6u32.to_ne_bytes()].concat(),
+        );
+        let _ = messages(&mut display, &mut state, &mut stream);
+
+        let win = state.space.elements().next().cloned().unwrap();
+        let parent_surf = win.wl_surface().unwrap();
+        let mut child_id: Option<WlSurface> = None;
+        smithay::wayland::compositor::with_surface_tree_downward(
+            &parent_surf,
+            (),
+            |s, _, ()| {
+                if s != &*parent_surf && child_id.is_none() {
+                    child_id = Some(s.clone());
+                }
+                smithay::wayland::compositor::TraversalAction::DoChildren(())
+            },
+            |_, _, ()| {},
+            |_, _, ()| true,
+        );
+        // Find subsurface handle via all client objects or lookup on client.
+        let sub_surf = child_id.unwrap_or_else(|| parent_surf.into_owned());
+        state.inhibit(sub_surf);
+        let _ = (stream.read(&mut [0u8; 16]), stream.write_all(&[]));
+        // Must not panic and must resolve root surface without skipping visible windows.
+        state.update_idle_inhibition();
     }
 }

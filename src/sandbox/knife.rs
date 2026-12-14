@@ -96,6 +96,10 @@ impl AppState {
         let (pc_x, pc_y) = piece.center();
         let window = piece.window.clone();
         let links = self.take_links(&[piece.id]);
+        if self.spin_piece == Some(piece.id) {
+            self.spin_piece = None;
+            self.spin_dir = 0.0;
+        }
         // Разрезанная сетка теряет смысл — части снова жёсткие.
         self.drop_soft(piece.id);
         if let Some(phys) = self.physics.as_mut() {
@@ -275,6 +279,9 @@ impl AppState {
 
     /// Super+Z: склеивает разрезанное окно обратно в один кусок.
     pub fn restore_focused_window(&mut self) {
+        if self.layout_mode != LayoutMode::Physics || self.transition.is_some() {
+            return;
+        }
         let Some(window) = self.get_focused_window() else {
             return;
         };

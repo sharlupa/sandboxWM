@@ -15,7 +15,9 @@ impl AppState {
         let size = output
             .current_mode()
             .map(|m| {
-                m.size
+                output
+                    .current_transform()
+                    .transform_size(m.size)
                     .to_f64()
                     .to_logical(output.current_scale().fractional_scale())
                     .to_i32_round()
@@ -63,13 +65,11 @@ impl AppState {
             .outputs()
             .map(|o| {
                 let r = self.output_geometry(o);
+                let max_x = (r.loc.x + r.size.w - 1).max(r.loc.x) as f64;
+                let max_y = (r.loc.y + r.size.h - 1).max(r.loc.y) as f64;
                 let point: Point<f64, Logical> = (
-                    target
-                        .x
-                        .clamp(r.loc.x as f64, (r.loc.x + r.size.w - 1) as f64),
-                    target
-                        .y
-                        .clamp(r.loc.y as f64, (r.loc.y + r.size.h - 1) as f64),
+                    target.x.clamp(r.loc.x as f64, max_x),
+                    target.y.clamp(r.loc.y as f64, max_y),
                 )
                     .into();
                 let delta = point - target;
@@ -95,13 +95,15 @@ impl AppState {
                     zone = Rectangle::from_size(r.size);
                 }
                 zone.loc += r.loc;
-                crate::tiling::shrink(zone, crate::layout::GAPS_OUT)
+                let (_, gaps_out) = self.effective_gaps();
+                crate::tiling::shrink(zone, gaps_out)
             })
             .collect();
         if areas.is_empty() {
+            let (_, gaps_out) = self.effective_gaps();
             vec![crate::tiling::shrink(
                 self.desktop_geometry(),
-                crate::layout::GAPS_OUT,
+                gaps_out,
             )]
         } else {
             areas

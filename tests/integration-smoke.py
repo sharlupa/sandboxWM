@@ -38,7 +38,7 @@ def main():
         runtime.mkdir(mode=0o700)
         config = temp / "config"
         config.mkdir()
-        config_file = config / "test.conf"
+        config_file = config / "config.toml"
         config_file.write_text('floating_apps = ["smoke-test"]\n[session]\nenabled = false\n[input]\nlayout = "us,ru"\noptions = "grp:alt_shift_toggle"\n')
         env = dict(os.environ, XDG_RUNTIME_DIR=str(runtime), SANDBOXWM_CONFIG=str(config),
                    XDG_STATE_HOME=str(temp / "state"), LIBGL_ALWAYS_SOFTWARE="1")
@@ -107,9 +107,9 @@ def main():
                 result = subprocess.run([str(temp / "xselection"), "read", "CLIPBOARD"], env=client_env, capture_output=True, text=True, timeout=15)
                 assert result.returncode == 0 and result.stdout == text, result
                 config_file.write_text('[input]\nlayout = "us"\n[session]\nenabled = false\n[rendering]\nbackground = "#132337"\n')
-                wait_for(lambda: "настройки перезагружены" in log.read_text())
+                wait_for(lambda: "[config] configuration reloaded" in log.read_text())
                 config_file.write_text('invalid = [\n')
-                wait_for(lambda: "настройки сохранены" in log.read_text())
+                wait_for(lambda: "[config] reload failed, keeping active config" in log.read_text())
                 assert msg(["outputs"])["ok"]
                 subprocess.run(["grim", str(temp / "capture.png")], env=client_env, check=True, timeout=5)
                 assert (temp / "capture.png").stat().st_size > 100

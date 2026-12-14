@@ -1,17 +1,20 @@
 # sandboxWM
 
-Daily-use additions: ordinary floating windows and automatic dialogs;
-bidirectional X11/Wayland clipboard and primary selection; clipboard-manager
-protocols; configurable XKB/libinput; command bindings, autostart, live config
-reload and local IPC. See `config/input.conf` and `config/desktop.conf`.
+Daily-use additions: ordinary floating windows and automatic dialogs (`xdg-dialog-v1`);
+bidirectional X11/Wayland clipboard and primary selection with `xwayland-keyboard-grab`;
+clipboard-manager protocols; configurable XKB/libinput + per-device overrides;
+`[[binds]]` and `[[window_rules]]`, autostart, live config reload, `sandboxWM check`,
+and local IPC (`sandboxWM msg`). See [`config/config.toml`](./config/config.toml).
 `Super+V` toggles floating, `Super+LMB` moves and `Super+RMB` resizes it.
 `Super+F6` reloads immediately; invalid edits preserve the previous config.
 
 The native DRM backend supports multiple outputs on **one selected GPU**,
-hotplug and fractional scaling. Tiles stay inside monitor boundaries;
-workspaces are shared across outputs. Configure `[outputs."DP-1"]` with
-`mode`, `scale`, `position` and `disabled`. Cross-GPU rendering is not
-implemented, and wlr-output-management remains read-only.
+hotplug and fractional scaling. Each monitor has its own active workspace,
+independent BSP tiling tree and fullscreen state; tiles stay inside monitor
+boundaries. Configure `[outputs."DP-1"]` with `mode`, `scale`, `position` and
+`disabled`, or adjust heads dynamically via `wlr-output-management`, output power
+via `zwlr-output-power-management-v1` / `msg dpms`, and gamma LUTs via
+`zwlr-gamma-control-manager-v1`. Cross-GPU rendering is not implemented.
 
 Native sessions implement ext-session-lock, ext-idle-notify and idle-inhibit.
 Lock confirmation waits for a covered frame on every output; locker crashes
@@ -20,9 +23,11 @@ locked. Nested Winit sessions do not advertise session-lock because they
 cannot securely lock their host. Verify your locker/PAM/suspend setup on the
 target machine before depending on it.
 
-IPC: `sandboxWM msg outputs`, `msg windows`, `msg reload`, `msg workspace 2`,
-`msg floating`, `msg fullscreen`, `msg quit`. Run from a terminal inside the
-session so `SANDBOXWM_SOCKET` is inherited. XWayland is restarted on failure.
+IPC: `sandboxWM msg outputs`, `msg windows`, `msg workspaces`, `msg reload`,
+`msg workspace 2`, `msg move-workspace 2`, `msg focus left|next`,
+`msg mode tiling|physics|toggle`, `msg dpms on|off|toggle [OUT]`,
+`msg floating`, `msg fullscreen`, `msg close`, `msg quit`. Run from a terminal
+inside the session so `SANDBOXWM_SOCKET` is inherited. XWayland is restarted on failure.
 
 `make install` installs the binary, session launcher, display-manager entry
 and portal preferences to `PREFIX` (default `/usr/local`). External panels,
@@ -62,7 +67,7 @@ and suspend/resume still need testing on the target machine.
 | §6 Inverse projection of input | ✅ | Clicks and text selection go through rotation, zoom, slicing and the deformed mesh |
 | §7 Slicing a window with a knife | ✅ | `Super+X`, swipe across a window; the parts are crops of one buffer and the app keeps working as a whole |
 
-Beyond the concept: workspaces (5 by default, each with its own tiling/physics), fullscreen windows in both modes (games: relative-pointer and pointer-constraints for mouse capture), bars over wlr-layer-shell (waybar, swaybg, mako, wofi) and ext-workspace (the waybar `ext/workspaces` module), XWayland (Steam, Discord and other X11 clients), DMA-BUF, wlr-screencopy (OBS via xdg-desktop-portal-wlr), wlr-output-management (read-only), clipboard and primary selection, `wp_viewporter`, server-side decorations, VT switching, render on demand.
+Beyond the concept: independent per-monitor workspaces (5 by default, each with its own tiling/physics and fullscreen), floating windows & dialogs (`xdg-dialog-v1`), bars over `wlr-layer-shell` (waybar, swaybg, mako, wofi), `ext-workspace-v1`, `zwlr-foreign-toplevel-management-v1` & `ext-foreign-toplevel-list-v1`, XWayland (with `xwayland-keyboard-grab`, clipboard & primary selection), DMA-BUF, `wlr-screencopy`, `wlr-output-management`, `zwlr-output-power-management-v1` (DPMS), `zwlr-gamma-control-manager-v1`, `text-input-v3` + `input-method-v2` (IME), `cursor-shape-v1`, `xdg-activation-v1`, `xdg-foreign`, `wp_viewporter`, `single-pixel-buffer`, `alpha-modifier`, `pointer-gestures`, `presentation-time`, `keyboard-shortcuts-inhibit`, server-side decorations, VT switching, render on demand.
 
 ## Controls
 
@@ -116,34 +121,28 @@ Every shortcut uses `Super`. Keys are configurable in `[controls]`.
 You need Rust (edition 2024) and these system libraries: `libwayland`, `libxkbcommon`, `libinput`, `libudev`, `libseat`, `libgbm`, `libEGL`/`libGLESv2`, `libdrm`; plus `Xwayland` for X11 apps.
 
 ```sh
+# NixOS / Nix
+nix-shell --run "cargo build --release --locked"
+# or with flakes:
+nix build
+
 # Debian/Ubuntu
 sudo apt install libudev-dev libinput-dev libseat-dev libgbm-dev libegl-dev \
     libwayland-dev libxkbcommon-dev libdrm-dev libgles-dev xwayland
 
-cargo build --release
-./target/release/sandboxWM
+cargo build --release --locked
+./target/release/sandboxWM --help
 ```
 
-The backend is picked automatically: without `WAYLAND_DISPLAY` and `DISPLAY` (started from a TTY) it runs native DRM/KMS via libseat; otherwise it opens a nested Winit window inside the current session.
+The backend is picked automatically: without `WAYLAND_DISPLAY` and `DISPLAY` (started from a TTY) it runs native DRM/KMS via libseat; otherwise it opens a nested Winit window inside the current session. Use `sandboxWM -c path/to/config.toml` to load a custom file or legacy `*.conf` directory, and `sandboxWM check` to validate configuration.
 
-Tests: `cargo test`. The mesh-renderer GL tests use software EGL (Mesa llvmpipe) and are skipped when it is missing.
+Tests: `cargo test --locked`. The mesh-renderer GL tests use software EGL (Mesa llvmpipe) and are skipped when it is missing.
 
 ## Configuration
 
-The first directory found is used: `$SANDBOXWM_CONFIG`, `$XDG_CONFIG_HOME/sandboxWM/`, `~/.config/sandboxWM/`, `./config/`. Every `*.conf` in it is TOML, merged table by table: a section can continue in another file, and a broken file is skipped with a message instead of resetting the others.
+The first source found is used: `$SANDBOXWM_CONFIG` (a `config.toml` file or a directory with `config.toml`/`*.conf`), `$XDG_CONFIG_HOME/sandboxWM/config.toml`, `~/.config/sandboxWM/config.toml`, `./config/config.toml` (falling back to legacy `*.conf` directories if `config.toml` is absent).
 
-| File | Sections |
-|---|---|
-| `sandboxWM.conf` | `[physics]` (gravity, floor, density, friction, zoom…), `[controls]` |
-| `gravity.conf` | `[gravity_modes]`: transition duration, zero gravity |
-| `drawing.conf` | `[drawing]`, `[materials.steel/glue/trampoline/rope]` |
-| `joints.conf` | `[joints.weld/spring/rope]` |
-| `softbody.conf` | `[soft_body]`: softness, squash, plasticity, jelly, mesh, inverse projection |
-| `slicing.conf` | `[slicing]` |
-| `session.conf` | `[session]`: autosave, path, TOML/JSON format, relaunching apps |
-| `window.conf` | `[window_props]` and per-app overrides: `[window_props.apps."org.gnome.Nautilus"] weight = 2.0, softness = 0.3, floating = true` |
-| `rendering.conf` | `[rendering]`: background colour, window borders (width, normal and active colour) |
-| `workspaces.conf` | `[workspaces]`: `count` — number of workspaces (1–32, 5 by default) |
+The default configuration is [`config/config.toml`](./config/config.toml). It supports `include = [...]` and contains `[input]` / `[input.devices.*]`, `[cursor]`, `[env]`, `[startup]`, `[appearance]` / `[rendering]`, `[workspaces]`, `[tiling]`, `[outputs.*]`, `[[binds]]`, `[[window_rules]]`, `[physics]`, `[gravity_modes]`, `[drawing]`, `[materials.*]`, `[joints.*]`, `[soft_body]`, `[slicing]`, and `[session]`.
 
 The session keeps every workspace (windows come back to their own workspace) and is stored in `$XDG_STATE_HOME/sandboxWM/session.toml` by default (with a `.bak` next to it); panics are logged to `$XDG_STATE_HOME/sandboxWM/panic.log`.
 
@@ -209,7 +208,8 @@ Differences from the concept's original technical plan:
 
 ## Known limitations
 
-- One monitor; scale 1 (HiDPI buffers are drawn downscaled).
+- Multi-monitor native DRM works on **one selected GPU** (`gpu = "/dev/dri/card..."`); cross-GPU rendering is not implemented.
+- Nested Winit runs in a single host window without native `ext-session-lock` or physical DRM DPMS/gamma.
 - A deformed soft window is drawn from a snapshot and redraws its bounding box every frame while it wobbles.
 - Relaunching apps from the session works for ordinary processes; complex ones (Steam, CEF wrappers, Snap after an update) may not come back from their argv.
 

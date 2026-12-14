@@ -355,6 +355,67 @@ impl WindowPhysics {
         self.world.integration_parameters.dt
     }
 
+    /// Applies hot-reloaded config parameters to a live physics world.
+    pub fn update_config(&mut self, config: &Config) {
+        self.cfg = config.physics.clone();
+        self.gravity_modes = config.gravity_modes.clone();
+        self.materials = config.materials.clone();
+        self.joints_cfg = config.joints.clone();
+        self.world.integration_parameters.dt =
+            self.cfg.physics_dt.clamp(1.0 / 480.0, 1.0 / 20.0);
+        self.world.gravity = if self.zero_gravity {
+            Vector::new(0.0, self.gravity_modes.weightless_gravity_y)
+        } else {
+            Vector::new(0.0, self.cfg.gravity_y)
+        };
+        if let Some(fy) = self.cfg.floor_y {
+            self.floor_y = fy;
+        }
+        // Update existing floor collider friction/position and piece damping/friction/restitution.
+        for (_, col) in self.world.colliders.iter_mut() {
+            match Tag::decode(col.user_data) {
+                Tag::Floor => {
+                    col.set_friction(self.cfg.friction);
+                }
+                Tag::Piece(_) => {
+                    col.set_friction(self.cfg.friction);
+                    col.set_restitution(self.cfg.restitution);
+                }
+                _ => {}
+            }
+        }
+        for (_, body) in self.world.bodies.iter_mut() {
+            if !body.is_dynamic() {
+                continue;
+            }
+            let is_piece = body
+                .colliders()
+                .iter()
+                .filter_map(|h| self.world.colliders.get(*h))
+                .any(|c| matches!(Tag::decode(c.user_data), Tag::Piece(_)));
+            if is_piece {
+                let piece_id = body
+                    .colliders()
+                    .iter()
+                    .filter_map(|h| self.world.colliders.get(*h))
+                    .find_map(|c| match Tag::decode(c.user_data) {
+                        Tag::Piece(id) => Some(id),
+                        _ => None,
+                    });
+                let weightless = piece_id
+                    .and_then(|id| self.pieces.get(&id))
+                    .is_some_and(|p| p.floating);
+                body.set_linear_damping(if self.zero_gravity || weightless {
+                    self.gravity_modes.weightless_linear_damping
+                } else {
+                    self.cfg.linear_damping
+                });
+                body.set_angular_damping(self.cfg.angular_damping);
+                body.wake_up(true);
+            }
+        }
+    }
+
     // ── Симуляция ──────────────────────────────────────────────────
 
     /// Продвигает симуляцию на `elapsed` секунд фиксированными шагами
@@ -391,6 +452,34 @@ impl WindowPhysics {
         let mut escaped = Vec::new();
         for (handle, body) in self.world.bodies.iter() {
             if !body.is_dynamic() {
+                continue;
+            }
+            let mut piece_id = None;
+            let mut is_non_piece = false;
+            for ch in body.colliders() {
+                if let Some(c) = self.world.colliders.get(*ch) {
+                    match Tag::decode(c.user_data) {
+                        Tag::Piece(id) => piece_id = Some(id),
+                        Tag::Rope { .. } | Tag::Line(_) | Tag::Floor => {
+                            is_non_piece = true;
+                            break;
+                        }
+                        Tag::None => {}
+                    }
+                }
+            }
+            let Some(pid) = piece_id.filter(|_| !is_non_piece) else {
+                continue;
+            };
+            let is_linked = self
+                .links
+                .values()
+                .any(|l| l.a.piece == pid || l.b.piece == pid);
+            let is_hooked = self.lines.values().any(|l| {
+                matches!(&l.kind, LineKind::Rope(c) if c.hook.as_ref().map_or(false, |(p, _)| *p == pid))
+            });
+            let is_glued = self.glue.iter().any(|g| g.piece == pid);
+            if is_linked || is_hooked || is_glued {
                 continue;
             }
             let top = body
@@ -1518,12 +1607,23 @@ impl WindowPhysics {
         if changed {
             self.glue_cooldown.insert(piece, 0.6);
         }
+        let rope_tag = Tag::Rope { excluded: [0, 0] }.encode();
         for line in self.lines.values_mut() {
             if let LineKind::Rope(chain) = &mut line.kind {
                 if chain.hook.as_ref().map_or(false, |(p, _)| *p == piece) {
                     if let Some((_, joints)) = chain.hook.take() {
                         for j in joints {
                             self.world.impulse_joints.remove(j, true);
+                        }
+                    }
+                    for &seg in &chain.segments {
+                        if let Some(body) = self.world.bodies.get(seg) {
+                            let cols: Vec<_> = body.colliders().to_vec();
+                            for ch in cols {
+                                if let Some(col) = self.world.colliders.get_mut(ch) {
+                                    col.user_data = rope_tag;
+                                }
+                            }
                         }
                     }
                     changed = true;
