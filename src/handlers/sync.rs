@@ -44,6 +44,10 @@ impl AppState {
         if self.syncobj_state.is_some() {
             return;
         }
+        if std::env::var_os("SANDBOXWM_NO_EXPLICIT_SYNC").is_some_and(|v| v != "0") {
+            println!("[sync] явная синхронизация отключена (SANDBOXWM_NO_EXPLICIT_SYNC)");
+            return;
+        }
         if !supports_syncobj_eventfd(&device) {
             println!("[sync] драйвер не умеет syncobj eventfd — без явной синхронизации");
             return;

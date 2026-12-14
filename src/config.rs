@@ -1,103 +1,149 @@
-//! Конфигурация sandboxWM.
+//! Configuration system for sandboxWM.
 //!
-//! Файлы конфига лежат в отдельной директории и имеют расширение `.conf`
-//! (как в Hyprland) — внутри это обычный TOML. Ищется директория (первая найденная):
-//! 1. `$SANDBOXWM_CONFIG` (если это директория)
-//! 2. `$XDG_CONFIG_HOME/sandboxWM/`
-//! 3. `~/.config/sandboxWM/`
-//! 4. `./config/` (рядом с cwd)
+//! Primary layout: a single `config.toml` (with optional `include = [...]`),
+//! plus full backward compatibility with legacy `*.conf` directories.
 //!
-//! Внутри найденной директории читаются все файлы `*.conf` (по алфавиту) и
-//! сливаются потаблично: одинаковые таблицы из разных файлов объединяются,
-//! повторный ключ из более позднего файла перекрывает ранний. Раньше файлы
-//! склеивались строкой, и любая повторная секция (`[gravity_modes]` была и в
-//! `gravity.conf`, и в `sandboxWM.conf`) давала `duplicate key` — весь конфиг
-//! молча откатывался к дефолтам. Файл с синтаксической ошибкой теперь
-//! пропускается с сообщением, остальные применяются.
-//!
-//! Раскладка по файлам (рекомендуемая, не обязательная):
-//!   - `sandboxWM.conf`  — `[physics]`, `[controls]`
-//!   - `gravity.conf`    — `[gravity_modes]`
-//!   - `drawing.conf`    — `[drawing]`, `[materials.*]`
-//!   - `joints.conf`     — `[joints.*]`
-//!   - `softbody.conf`   — `[soft_body]`
-//!   - `slicing.conf`    — `[slicing]`
-//!   - `session.conf`    — `[session]`
-//!   - `window.conf`     — `[window_props]`
-//!   - `rendering.conf`  — `[rendering]`
-//!   - `workspaces.conf` — `[workspaces]`
-//!
-//! Отсутствующие файлы/поля → [`Default`].
+//! Search order:
+//! 1. Explicit `--config <path>` CLI override
+//! 2. `$SANDBOXWM_CONFIG` (file or directory)
+//! 3. `$XDG_CONFIG_HOME/sandboxWM/config.toml` (or legacy `*.conf` in that dir)
+//! 4. `~/.config/sandboxWM/config.toml` (or legacy `*.conf` in that dir)
+//! 5. `./config/config.toml` (or legacy `*.conf` in `./config/`)
+//! 6. `/etc/xdg/sandboxWM/config.toml`
+//! 7. `/usr/share/sandboxWM/config.toml`
+//! 8. `/usr/local/share/sandboxWM/config.toml`
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::UNIX_EPOCH;
 
-/// Корневой конфиг.
+static CONFIG_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn set_config_override(path: PathBuf) {
+    let _ = CONFIG_OVERRIDE.set(path);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigSource {
+    File(PathBuf),
+    LegacyDir(PathBuf),
+}
+
+impl ConfigSource {
+    pub fn display_path(&self) -> &Path {
+        match self {
+            Self::File(p) | Self::LegacyDir(p) => p,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ConfigLoadReport {
+    pub source: Option<ConfigSource>,
+    pub warnings: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+/// Root configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    pub general: GeneralConfig,
+    pub env: HashMap<String, String>,
+    pub cursor: CursorConfig,
+    pub layout: LayoutConfig,
     pub gpu: Option<PathBuf>,
     pub physics: PhysicsConfig,
     pub controls: ControlsConfig,
-    /// Режимы гравитации (концепт §1).
     pub gravity_modes: GravityModesConfig,
-    /// Рисование физических линий курсором (концепт §2).
     pub drawing: DrawingConfig,
-    /// Материалы линий: сталь / клей / батут / верёвка.
     pub materials: MaterialsConfig,
-    /// Скрепление окон (Weld / Spring / Rope, концепт §4).
     pub joints: JointsConfig,
-    /// Мягкие тела / деформация окон (концепт §5–6).
     pub soft_body: SoftBodyConfig,
-    /// Разрезание окон (концепт §7).
     pub slicing: SlicingConfig,
-    /// Персистентность сессии (концепт §3).
     pub session: SessionConfig,
-    /// Свойства окон по умолчанию и per-app overrides.
     pub window_props: WindowPropsConfig,
+    #[serde(alias = "appearance")]
     pub rendering: RenderingConfig,
-    /// Рабочие столы.
     pub workspaces: WorkspacesConfig,
-    /// Мышь и игры.
     pub input: InputConfig,
     pub binds: Vec<CommandBinding>,
+    pub window_rules: Vec<WindowRule>,
     pub floating_apps: Vec<String>,
     pub startup: StartupConfig,
     pub outputs: HashMap<String, OutputConfig>,
+    #[serde(skip)]
+    pub controls_present: bool,
+    #[serde(skip)]
+    pub warnings: Vec<String>,
 }
 
 impl Config {
-    /// Загружает конфиг из директории `.conf`-файлов или возвращает defaults.
     pub fn load() -> Self {
-        match Self::find_config_dir() {
-            Some(dir) => match Self::load_from_dir(&dir) {
+        match Self::find_config_source() {
+            Some(source) => match Self::load_from_source(&source, false) {
                 Ok(cfg) => {
-                    println!("[config] загружен из директории: {}", dir.display());
+                    for w in &cfg.warnings {
+                        eprintln!("[config] warning: {w}");
+                    }
+                    println!("[config] loaded from {}", source.display_path().display());
                     cfg
                 }
                 Err(e) => {
                     eprintln!(
-                        "[config] ошибка чтения директории {}: {e} — используем defaults",
-                        dir.display()
+                        "[config] failed to load {}: {e} — using defaults",
+                        source.display_path().display()
                     );
                     Self::default()
                 }
             },
             None => {
-                println!("[config] директория конфига не найдена — используем defaults");
+                println!("[config] no config file found — using defaults");
                 Self::default()
             }
         }
     }
 
-    /// Читает все `*.conf` директории и сливает их потаблично (см. модульную
-    /// документацию). Ошибка в одном файле не отменяет остальные.
-    fn load_from_dir(dir: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn reload() -> Result<Self, Box<dyn std::error::Error>> {
+        let source = Self::find_config_source().ok_or("configuration file or directory not found")?;
+        Self::load_from_source(&source, true)
+    }
+
+    pub fn check() -> ConfigLoadReport {
+        let Some(source) = Self::find_config_source() else {
+            return ConfigLoadReport {
+                source: None,
+                warnings: vec!["no configuration file found; defaults would be used".into()],
+                errors: Vec::new(),
+            };
+        };
+        match Self::load_from_source(&source, true) {
+            Ok(cfg) => {
+                let mut warnings = cfg.warnings.clone();
+                warnings.extend(cfg.validate_semantics());
+                ConfigLoadReport {
+                    source: Some(source),
+                    warnings,
+                    errors: Vec::new(),
+                }
+            }
+            Err(e) => ConfigLoadReport {
+                source: Some(source),
+                warnings: Vec::new(),
+                errors: vec![e.to_string()],
+            },
+        }
+    }
+
+    pub fn load_from_dir(dir: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         Self::read_dir(dir, false)
     }
 
-    fn read_dir(dir: &Path, strict: bool) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn read_dir(dir: &Path, strict: bool) -> Result<Self, Box<dyn std::error::Error>> {
         let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.path())
@@ -108,42 +154,248 @@ impl Config {
         files.sort();
 
         let mut merged = toml::Table::new();
+        let mut warnings = Vec::new();
         for path in &files {
             let text = std::fs::read_to_string(path)?;
             match text.parse::<toml::Table>() {
                 Ok(table) => merge_tables(&mut merged, table),
                 Err(e) if strict => return Err(format!("{}: {e}", path.display()).into()),
-                Err(e) => eprintln!("[config] {} пропущен: {e}", path.display()),
+                Err(e) => {
+                    let msg = format!("{}: {e}", path.display());
+                    eprintln!("[config] skipped {msg}");
+                    warnings.push(format!("skipped invalid file {msg}"));
+                }
             }
         }
+        Self::from_merged_table(merged, warnings)
+    }
 
+    pub fn load_from_file(path: &Path, strict: bool) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut merged = toml::Table::new();
+        let mut visited = HashSet::new();
+        let mut warnings = Vec::new();
+        load_toml_recursive(path, &mut visited, &mut merged, strict, &mut warnings)?;
+        Self::from_merged_table(merged, warnings)
+    }
+
+    fn load_from_source(
+        source: &ConfigSource,
+        strict: bool,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        match source {
+            ConfigSource::File(p) => Self::load_from_file(p, strict),
+            ConfigSource::LegacyDir(d) => {
+                static WARNED: OnceLock<()> = OnceLock::new();
+                if WARNED.set(()).is_ok() {
+                    eprintln!(
+                        "[config] legacy *.conf directory {} loaded; consider migrating to config.toml",
+                        d.display()
+                    );
+                }
+                Self::read_dir(d, strict)
+            }
+        }
+    }
+
+    fn from_merged_table(
+        mut merged: toml::Table,
+        mut warnings: Vec<String>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let controls_present = merged.contains_key("controls");
+        collect_unknown_keys(&merged, &mut warnings);
+        normalize_toml_table(&mut merged);
         let mut cfg: Config = toml::Value::Table(merged).try_into()?;
+        cfg.controls_present = controls_present;
+        cfg.warnings = warnings;
         cfg.sanitize();
+        cfg.warnings.extend(cfg.validate_semantics());
         Ok(cfg)
     }
 
-    /// Чинит значения, на которых код иначе упал бы (`clamp` с min > max
-    /// паникует и в release) или повёл бы себя бессмысленно.
-    fn sanitize(&mut self) {
+    /// Validates semantic fields (colors, keybindings, output modes, etc.).
+    pub fn validate_semantics(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for (name, color) in [
+            ("appearance.background", &self.rendering.background),
+            ("appearance.border_color", &self.rendering.border_color),
+            ("appearance.border_active_color", &self.rendering.border_active_color),
+            ("appearance.border_floating_color", &self.rendering.border_floating_color),
+            ("physics.floor_color", &self.physics.floor_color),
+            ("physics.drawing.preview_color", &self.drawing.preview_color),
+            ("physics.materials.steel.color", &self.materials.steel.color),
+            ("physics.materials.glue.color", &self.materials.glue.color),
+            ("physics.materials.trampoline.color", &self.materials.trampoline.color),
+            ("physics.materials.rope.color", &self.materials.rope.color),
+            ("physics.joints.spring.color", &self.joints.spring.color),
+        ] {
+            if !is_valid_color(color) {
+                warnings.push(format!("invalid hex color at '{name}': {color:?}"));
+            }
+        }
+        for b in &self.binds {
+            if !is_valid_binding_syntax(&b.key) {
+                warnings.push(format!("invalid keybinding syntax: {:?}", b.key));
+            }
+            if b.exec.as_ref().is_none_or(|s| s.trim().is_empty()) && b.action.is_none() {
+                warnings.push(format!(
+                    "bind {:?} has neither 'exec' nor 'action'",
+                    b.key
+                ));
+            }
+        }
+        for (out_name, out) in &self.outputs {
+            if out.mode != "preferred" && !out.mode.is_empty() && !is_valid_mode_str(&out.mode) {
+                warnings.push(format!(
+                    "outputs.{out_name}.mode {:?} should be 'preferred' or 'WxH[@Hz]'",
+                    out.mode
+                ));
+            }
+            if parse_transform(&out.transform).is_none() {
+                warnings.push(format!(
+                    "outputs.{out_name}.transform {:?} is unknown",
+                    out.transform
+                ));
+            }
+        }
+        warnings
+    }
+
+    /// Cleans/clamps numeric ranges so invalid floats can never poison rapier2d or Smithay.
+    pub fn sanitize(&mut self) {
+        if let Some(gpu) = self.general.gpu.clone()
+            && self.gpu.is_none()
+        {
+            self.gpu = Some(gpu);
+        }
         let p = &mut self.physics;
+        let pd = PhysicsConfig::default();
         if !(p.zoom_min.is_finite() && p.zoom_min > 0.0) {
-            p.zoom_min = PhysicsConfig::default().zoom_min;
+            p.zoom_min = pd.zoom_min;
         }
         if !(p.zoom_max.is_finite() && p.zoom_max > 0.0) {
-            p.zoom_max = PhysicsConfig::default().zoom_max;
+            p.zoom_max = pd.zoom_max;
         }
         if p.zoom_min > p.zoom_max {
             std::mem::swap(&mut p.zoom_min, &mut p.zoom_max);
         }
         if !(p.physics_dt.is_finite() && p.physics_dt > 0.0) {
-            p.physics_dt = PhysicsConfig::default().physics_dt;
+            p.physics_dt = pd.physics_dt;
+        }
+        if !(p.gravity_y.is_finite()) {
+            p.gravity_y = pd.gravity_y;
+        }
+        if !(p.floor_half_w.is_finite() && p.floor_half_w > 0.0) {
+            p.floor_half_w = pd.floor_half_w;
+        }
+        if !(p.floor_half_h.is_finite() && p.floor_half_h > 0.0) {
+            p.floor_half_h = pd.floor_half_h;
+        }
+        if !(p.density.is_finite() && p.density > 0.0) {
+            p.density = pd.density;
+        }
+        if !(p.linear_damping.is_finite() && p.linear_damping >= 0.0) {
+            p.linear_damping = pd.linear_damping;
+        }
+        if !(p.angular_damping.is_finite() && p.angular_damping >= 0.0) {
+            p.angular_damping = pd.angular_damping;
+        }
+        if !(p.friction.is_finite() && p.friction >= 0.0) {
+            p.friction = pd.friction;
+        }
+        if !(p.restitution.is_finite() && p.restitution >= 0.0) {
+            p.restitution = pd.restitution;
+        }
+        if !(p.max_drag_speed.is_finite() && p.max_drag_speed >= 0.0) {
+            p.max_drag_speed = pd.max_drag_speed;
+        }
+        if !p.spin_rate.is_finite() {
+            p.spin_rate = pd.spin_rate;
+        }
+        if !(p.camera_step.is_finite() && p.camera_step >= 0.0) {
+            p.camera_step = pd.camera_step;
         }
         if !p.camera_lerp.is_finite() {
-            p.camera_lerp = PhysicsConfig::default().camera_lerp;
+            p.camera_lerp = pd.camera_lerp;
         }
+        p.camera_lerp = p.camera_lerp.clamp(0.01, 1.0);
         if p.floor_y.is_some_and(|y| !y.is_finite()) {
             p.floor_y = None;
         }
+
+        // Gravity modes, materials, joints, softbody, slicing
+        if !(self.gravity_modes.freeze_transition_secs.is_finite()
+            && self.gravity_modes.freeze_transition_secs >= 0.0)
+        {
+            self.gravity_modes.freeze_transition_secs =
+                GravityModesConfig::default().freeze_transition_secs;
+        }
+        if !(self.gravity_modes.freeze_settle_speed.is_finite()
+            && self.gravity_modes.freeze_settle_speed >= 0.0)
+        {
+            self.gravity_modes.freeze_settle_speed =
+                GravityModesConfig::default().freeze_settle_speed;
+        }
+        if !self.gravity_modes.weightless_gravity_y.is_finite() {
+            self.gravity_modes.weightless_gravity_y = 0.0;
+        }
+        if !(self.gravity_modes.weightless_linear_damping.is_finite()
+            && self.gravity_modes.weightless_linear_damping >= 0.0)
+        {
+            self.gravity_modes.weightless_linear_damping =
+                GravityModesConfig::default().weightless_linear_damping;
+        }
+        if !(self.materials.steel.thickness.is_finite() && self.materials.steel.thickness > 0.0) {
+            self.materials.steel.thickness = SteelMaterialConfig::default().thickness;
+        }
+        if !(self.materials.glue.thickness.is_finite() && self.materials.glue.thickness > 0.0) {
+            self.materials.glue.thickness = GlueMaterialConfig::default().thickness;
+        }
+        if !(self.materials.trampoline.thickness.is_finite()
+            && self.materials.trampoline.thickness > 0.0)
+        {
+            self.materials.trampoline.thickness = TrampolineMaterialConfig::default().thickness;
+        }
+        if !(self.materials.rope.thickness.is_finite() && self.materials.rope.thickness > 0.0) {
+            self.materials.rope.thickness = RopeMaterialConfig::default().thickness;
+        }
+        if !(self.materials.rope.segment_length.is_finite()
+            && self.materials.rope.segment_length > 1.0)
+        {
+            self.materials.rope.segment_length = RopeMaterialConfig::default().segment_length;
+        }
+        if !(self.joints.spring.stiffness.is_finite() && self.joints.spring.stiffness >= 0.0) {
+            self.joints.spring.stiffness = SpringJointConfig::default().stiffness;
+        }
+        if !(self.joints.spring.damping.is_finite() && self.joints.spring.damping >= 0.0) {
+            self.joints.spring.damping = SpringJointConfig::default().damping;
+        }
+        if !(self.soft_body.softness.is_finite()) {
+            self.soft_body.softness = SoftBodyConfig::default().softness;
+        }
+        self.soft_body.softness = self.soft_body.softness.clamp(0.0, 1.0);
+        if !(self.soft_body.jelly_softness.is_finite()) {
+            self.soft_body.jelly_softness = SoftBodyConfig::default().jelly_softness;
+        }
+        self.soft_body.jelly_softness = self.soft_body.jelly_softness.clamp(0.0, 1.0);
+        if !(self.soft_body.plasticity.is_finite()) {
+            self.soft_body.plasticity = SoftBodyConfig::default().plasticity;
+        }
+        self.soft_body.plasticity = self.soft_body.plasticity.clamp(0.0, 1.0);
+        self.soft_body.mesh_resolution = self.soft_body.mesh_resolution.clamp(1, 32);
+
+        self.layout.gaps_in = self.layout.gaps_in.clamp(0, 128);
+        self.layout.gaps_out = self.layout.gaps_out.clamp(0, 256);
+        if !self.layout.default_split_ratio.is_finite() {
+            self.layout.default_split_ratio = 0.5;
+        }
+        self.layout.default_split_ratio = self.layout.default_split_ratio.clamp(0.1, 0.9);
+        self.layout.default_floating_size[0] = self.layout.default_floating_size[0].clamp(64, 8192);
+        self.layout.default_floating_size[1] = self.layout.default_floating_size[1].clamp(64, 8192);
+
+        if !(self.rendering.border_width.is_finite() && self.rendering.border_width >= 0.0) {
+            self.rendering.border_width = RenderingConfig::default().border_width;
+        }
+
         self.workspaces.count = self.workspaces.count.clamp(1, MAX_WORKSPACES);
         self.input.repeat_delay = self.input.repeat_delay.clamp(0, 5000);
         self.input.repeat_rate = self.input.repeat_rate.clamp(0, 200);
@@ -151,6 +403,13 @@ impl Config {
             self.input.accel_speed = 0.0;
         }
         self.input.accel_speed = self.input.accel_speed.clamp(-1.0, 1.0);
+        if !(self.input.scroll_factor.is_finite() && self.input.scroll_factor > 0.0) {
+            self.input.scroll_factor = 1.0;
+        }
+        self.input.scroll_factor = self.input.scroll_factor.clamp(0.05, 10.0);
+        if let Some(size) = &mut self.cursor.size {
+            *size = (*size).clamp(8, 256);
+        }
         for output in self.outputs.values_mut() {
             if !output.scale.is_finite() {
                 output.scale = 1.0;
@@ -164,63 +423,148 @@ impl Config {
         }
     }
 
-    pub fn reload() -> Result<Self, Box<dyn std::error::Error>> {
-        let dir = Self::find_config_dir().ok_or("configuration directory not found")?;
-        Self::read_dir(&dir, true)
-    }
-
     pub fn fingerprint() -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        if let Some(dir) = Self::find_config_dir() {
-            dir.hash(&mut h);
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                let mut files: Vec<_> = entries
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| p.extension().is_some_and(|e| e == "conf"))
-                    .collect();
-                files.sort();
-                for path in files {
-                    path.hash(&mut h);
-                    std::fs::read(path).ok().hash(&mut h);
+        if let Some(source) = Self::find_config_source() {
+            match source {
+                ConfigSource::File(path) => {
+                    let mut visited = HashSet::new();
+                    hash_file_metadata_recursive(&path, &mut visited, &mut h);
+                }
+                ConfigSource::LegacyDir(dir) => {
+                    dir.hash(&mut h);
+                    if let Ok(entries) = std::fs::read_dir(dir) {
+                        let mut files: Vec<_> = entries
+                            .flatten()
+                            .map(|e| e.path())
+                            .filter(|p| p.extension().is_some_and(|e| e == "conf"))
+                            .collect();
+                        files.sort();
+                        for path in files {
+                            hash_file_metadata(&path, &mut h);
+                        }
+                    }
                 }
             }
         }
         h.finish()
     }
 
-    fn find_config_dir() -> Option<PathBuf> {
-        if let Ok(p) = std::env::var("SANDBOXWM_CONFIG") {
+    pub fn find_config_source() -> Option<ConfigSource> {
+        if let Some(p) = CONFIG_OVERRIDE.get() {
+            return resolve_path_source(p);
+        }
+        if let Ok(p) = std::env::var("SANDBOXWM_CONFIG")
+            && !p.trim().is_empty()
+        {
             let pb = PathBuf::from(p);
-            if pb.is_dir() {
-                return Some(pb);
+            if let Some(src) = resolve_path_source(&pb) {
+                return Some(src);
             }
         }
 
-        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-            let p = PathBuf::from(xdg).join("sandboxWM");
-            if p.is_dir() {
-                return Some(p);
+        let mut dirs = Vec::new();
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+            && !xdg.trim().is_empty()
+        {
+            dirs.push(PathBuf::from(xdg).join("sandboxWM"));
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            dirs.push(PathBuf::from(home).join(".config").join("sandboxWM"));
+        }
+        dirs.push(PathBuf::from("config"));
+
+        for dir in &dirs {
+            if let Some(src) = resolve_dir_source(dir) {
+                return Some(src);
             }
         }
 
-        if let Ok(home) = std::env::var("HOME") {
-            let p = PathBuf::from(home).join(".config").join("sandboxWM");
-            if p.is_dir() {
-                return Some(p);
+        for system_file in [
+            "/etc/xdg/sandboxWM/config.toml",
+            "/usr/share/sandboxWM/config.toml",
+            "/usr/local/share/sandboxWM/config.toml",
+        ] {
+            let p = PathBuf::from(system_file);
+            if p.is_file() {
+                return Some(ConfigSource::File(p));
             }
         }
-
-        let local = PathBuf::from("config");
-        if local.is_dir() {
-            return Some(local);
-        }
-
         None
     }
 
-    /// Свойства конкретного окна: дефолты + override по app_id/классу.
+    /// Match unified `[[window_rules]]` plus legacy `floating_apps` and `[window_props.apps.*]`.
+    pub fn match_window_rules(
+        &self,
+        app_id: &str,
+        instance: &str,
+        title: &str,
+        is_xwayland: bool,
+    ) -> MatchedWindowRules {
+        let mut out = MatchedWindowRules::default();
+        if self
+            .floating_apps
+            .iter()
+            .any(|app| !app.is_empty() && app.eq_ignore_ascii_case(app_id))
+        {
+            out.floating = Some(true);
+        }
+        let props = self.window_override(app_id);
+        out.physics_weight = props.weight;
+        out.physics_body = props.body;
+        out.physics_weightless = props.floating;
+
+        for rule in &self.window_rules {
+            if let Some(xw) = rule.xwayland
+                && xw != is_xwayland
+            {
+                continue;
+            }
+            if let Some(pat) = &rule.app_id
+                && !(rule_matches(pat, app_id)
+                    || (!instance.is_empty() && rule_matches(pat, instance)))
+            {
+                continue;
+            }
+            if let Some(pat) = &rule.instance
+                && !rule_matches(pat, instance)
+            {
+                continue;
+            }
+            if let Some(pat) = &rule.title
+                && !rule_matches(pat, title)
+            {
+                continue;
+            }
+            if let Some(v) = rule.floating {
+                out.floating = Some(v);
+            }
+            if let Some(v) = rule.fullscreen {
+                out.fullscreen = Some(v);
+            }
+            if let Some(v) = rule.workspace {
+                out.workspace = Some(v);
+            }
+            if let Some(v) = rule.size {
+                out.size = Some(v);
+            }
+            if let Some(v) = rule.physics_weight {
+                out.physics_weight = Some(v);
+            }
+            if let Some(v) = rule.physics_body {
+                out.physics_body = Some(v);
+            }
+            if let Some(v) = rule.physics_weightless {
+                out.physics_weightless = Some(v);
+            }
+        }
+        out
+    }
+
+    /// Legacy helper: default physics props + per-app override.
     pub fn window_override(&self, app_id: &str) -> WindowOverride {
         let props = &self.window_props;
         let mut out = WindowOverride {
@@ -245,13 +589,207 @@ impl Config {
         }
         out
     }
+
+    /// Effective bindings in priority order (user `[[binds]]`, legacy `[controls]`, defaults).
+    pub fn effective_binds(&self) -> Vec<CommandBinding> {
+        let mut resolved: Vec<CommandBinding> = Vec::new();
+        let mut upsert = |binding: CommandBinding| {
+            let sig = binding_signature(&binding.key);
+            if let Some(sig) = sig
+                && let Some(pos) = resolved
+                    .iter()
+                    .position(|existing| binding_signature(&existing.key).as_ref() == Some(&sig))
+            {
+                resolved[pos] = binding;
+                return;
+            }
+            resolved.push(binding);
+        };
+
+        if self.general.default_binds {
+            for b in default_bindings(&self.controls.terminal) {
+                upsert(b);
+            }
+        }
+        if self.controls_present {
+            for b in bindings_from_controls(&self.controls) {
+                upsert(b);
+            }
+        }
+        for b in &self.binds {
+            upsert(b.clone());
+        }
+        resolved
+    }
+
+    pub fn workspace_name(&self, idx: usize) -> String {
+        self.workspaces
+            .names
+            .get(idx)
+            .filter(|n| !n.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| format!("{}", idx + 1))
+    }
 }
 
-/// Рекурсивное слияние: таблицы объединяются, прочие значения перекрываются.
+fn resolve_path_source(p: &Path) -> Option<ConfigSource> {
+    if p.is_file() {
+        Some(ConfigSource::File(p.to_path_buf()))
+    } else if p.is_dir() {
+        resolve_dir_source(p)
+    } else {
+        None
+    }
+}
+
+fn resolve_dir_source(dir: &Path) -> Option<ConfigSource> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let toml_path = dir.join("config.toml");
+    if toml_path.is_file() {
+        return Some(ConfigSource::File(toml_path));
+    }
+    let has_conf = std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            let p = e.path();
+            p.is_file() && p.extension().is_some_and(|ext| ext == "conf")
+        });
+    has_conf.then(|| ConfigSource::LegacyDir(dir.to_path_buf()))
+}
+
+fn hash_file_metadata<H: std::hash::Hasher>(path: &Path, h: &mut H) {
+    use std::hash::Hash;
+    path.hash(h);
+    if let Ok(meta) = std::fs::metadata(path) {
+        meta.len().hash(h);
+        if let Ok(mtime) = meta.modified()
+            && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
+        {
+            dur.as_secs().hash(h);
+            dur.subsec_nanos().hash(h);
+        }
+    }
+}
+
+fn hash_file_metadata_recursive<H: std::hash::Hasher>(
+    path: &Path,
+    visited: &mut HashSet<PathBuf>,
+    h: &mut H,
+) {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !visited.insert(canon) {
+        return;
+    }
+    hash_file_metadata(path, h);
+    if let Ok(text) = std::fs::read_to_string(path)
+        && let Ok(table) = text.parse::<toml::Table>()
+        && let Some(toml::Value::Array(includes)) = table.get("include")
+    {
+        let base = path.parent().unwrap_or_else(|| Path::new("."));
+        for inc in includes {
+            if let Some(pat) = inc.as_str() {
+                for p in expand_include(base, pat) {
+                    hash_file_metadata_recursive(&p, visited, h);
+                }
+            }
+        }
+    }
+}
+
+fn expand_include(base: &Path, pattern: &str) -> Vec<PathBuf> {
+    let candidate = if Path::new(pattern).is_absolute() {
+        PathBuf::from(pattern)
+    } else {
+        base.join(pattern)
+    };
+    if let Some(file_pat) = candidate.file_name().and_then(|s| s.to_str())
+        && (file_pat.contains('*') || file_pat.contains('?'))
+    {
+        let Some(parent) = candidate.parent() else {
+            return Vec::new();
+        };
+        let Ok(entries) = std::fs::read_dir(parent) else {
+            return Vec::new();
+        };
+        let mut matched: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| glob_match(file_pat, n))
+            })
+            .collect();
+        matched.sort();
+        return matched;
+    }
+    if candidate.is_file() {
+        vec![candidate]
+    } else {
+        Vec::new()
+    }
+}
+
+fn load_toml_recursive(
+    path: &Path,
+    visited: &mut HashSet<PathBuf>,
+    merged: &mut toml::Table,
+    strict: bool,
+    warnings: &mut Vec<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !visited.insert(canon) {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(path)?;
+    let mut table = match text.parse::<toml::Table>() {
+        Ok(t) => t,
+        Err(e) if strict => return Err(format!("{}: {e}", path.display()).into()),
+        Err(e) => {
+            warnings.push(format!("syntax error in {}: {e}", path.display()));
+            return Ok(());
+        }
+    };
+    let includes = match table.remove("include") {
+        Some(toml::Value::Array(arr)) => arr
+            .into_iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect(),
+        Some(_) => {
+            warnings.push(format!("{}: 'include' must be an array of paths", path.display()));
+            Vec::new()
+        }
+        None => Vec::new(),
+    };
+    merge_tables(merged, table);
+
+    let base = path.parent().unwrap_or_else(|| Path::new("."));
+    for pat in includes {
+        let targets = expand_include(base, &pat);
+        if targets.is_empty() {
+            warnings.push(format!("{}: include {:?} matched no files", path.display(), pat));
+        }
+        for target in targets {
+            load_toml_recursive(&target, visited, merged, strict, warnings)?;
+        }
+    }
+    Ok(())
+}
+
+/// Recursively merges tables and appends arrays (`binds`, `window_rules`, `commands`, `floating_apps`).
 fn merge_tables(dst: &mut toml::Table, src: toml::Table) {
     for (key, value) in src {
         match (dst.get_mut(&key), value) {
             (Some(toml::Value::Table(d)), toml::Value::Table(s)) => merge_tables(d, s),
+            (Some(toml::Value::Array(d)), toml::Value::Array(s)) => {
+                d.extend(s);
+            }
             (_, v) => {
                 dst.insert(key, v);
             }
@@ -259,7 +797,283 @@ fn merge_tables(dst: &mut toml::Table, src: toml::Table) {
     }
 }
 
-/// `#rrggbb` / `#rrggbbaa` → линейный RGBA 0..1. Некорректная строка → белый.
+fn normalize_toml_table(table: &mut toml::Table) {
+    // [appearance] -> [rendering]
+    if let Some(toml::Value::Table(app)) = table.remove("appearance") {
+        match table.get_mut("rendering") {
+            Some(toml::Value::Table(ren)) => merge_tables(ren, app),
+            _ => {
+                table.insert("rendering".into(), toml::Value::Table(app));
+            }
+        }
+    }
+
+    // [physics.{gravity,drawing,materials,joints,soft_body,slicing}] -> top-level equivalents
+    if let Some(toml::Value::Table(phys)) = table.get_mut("physics") {
+        let sub_mappings = [
+            ("gravity", "gravity_modes"),
+            ("drawing", "drawing"),
+            ("materials", "materials"),
+            ("joints", "joints"),
+            ("soft_body", "soft_body"),
+            ("slicing", "slicing"),
+        ];
+        let mut extracted = Vec::new();
+        for (src_k, dst_k) in sub_mappings {
+            if let Some(val) = phys.remove(src_k) {
+                extracted.push((dst_k.to_string(), val));
+            }
+        }
+        for (dst_k, val) in extracted {
+            if let toml::Value::Table(src_tbl) = val {
+                match table.get_mut(&dst_k) {
+                    Some(toml::Value::Table(dst_tbl)) => merge_tables(dst_tbl, src_tbl),
+                    _ => {
+                        table.insert(dst_k, toml::Value::Table(src_tbl));
+                    }
+                }
+            }
+        }
+    }
+
+    // [input.keyboard] -> flat [input] fields
+    if let Some(toml::Value::Table(inp)) = table.get_mut("input")
+        && let Some(toml::Value::Table(kbd)) = inp.remove("keyboard")
+    {
+        for (k, v) in kbd {
+            inp.entry(k).or_insert(v);
+        }
+    }
+}
+
+fn collect_unknown_keys(table: &toml::Table, warnings: &mut Vec<String>) {
+    const ROOT_KEYS: &[&str] = &[
+        "include",
+        "general",
+        "env",
+        "cursor",
+        "layout",
+        "gpu",
+        "physics",
+        "controls",
+        "gravity_modes",
+        "drawing",
+        "materials",
+        "joints",
+        "soft_body",
+        "slicing",
+        "session",
+        "window_props",
+        "rendering",
+        "appearance",
+        "workspaces",
+        "input",
+        "binds",
+        "window_rules",
+        "floating_apps",
+        "startup",
+        "outputs",
+    ];
+    for (k, v) in table {
+        if !ROOT_KEYS.contains(&k.as_str()) {
+            warnings.push(format!("unknown top-level key '{k}'"));
+            continue;
+        }
+        if let toml::Value::Table(sub) = v {
+            let allowed: Option<&[&str]> = match k.as_str() {
+                "general" => Some(&[
+                    "gpu",
+                    "default_mode",
+                    "focus_follows_mouse",
+                    "cursor_warp",
+                    "default_binds",
+                ]),
+                "cursor" => Some(&["theme", "size"]),
+                "layout" => Some(&[
+                    "gaps_in",
+                    "gaps_out",
+                    "default_split_ratio",
+                    "smart_gaps",
+                    "default_floating_size",
+                ]),
+                "rendering" | "appearance" => Some(&[
+                    "background",
+                    "border_width",
+                    "border_color",
+                    "border_active_color",
+                    "border_floating_color",
+                ]),
+                "workspaces" => Some(&["count", "names"]),
+                "startup" => Some(&["commands"]),
+                "slicing" => Some(&["min_piece_size", "cut_gap"]),
+                "gravity_modes" => Some(&[
+                    "freeze_transition_secs",
+                    "freeze_settle_speed",
+                    "weightless_gravity_y",
+                    "weightless_linear_damping",
+                ]),
+                "drawing" => Some(&[
+                    "min_point_spacing",
+                    "default_thickness",
+                    "max_points",
+                    "preview_color",
+                    "default_material",
+                ]),
+                "soft_body" => Some(&[
+                    "softness",
+                    "impact_squash",
+                    "plasticity",
+                    "jelly_softness",
+                    "jelly_impact_squash",
+                    "mesh_resolution",
+                    "text_reprojection",
+                ]),
+                "session" => Some(&[
+                    "enabled",
+                    "autosave",
+                    "autosave_interval_secs",
+                    "save_path",
+                    "format",
+                    "restore_apps",
+                    "restore_timeout_secs",
+                ]),
+                "physics" => Some(&[
+                    "physics_dt",
+                    "gravity_y",
+                    "floor_y",
+                    "floor_half_w",
+                    "floor_half_h",
+                    "floor_visible",
+                    "floor_color",
+                    "floor_dots",
+                    "density",
+                    "linear_damping",
+                    "angular_damping",
+                    "friction",
+                    "restitution",
+                    "max_drag_speed",
+                    "spin_rate",
+                    "camera_step",
+                    "camera_lerp",
+                    "zoom_min",
+                    "zoom_max",
+                    "gravity",
+                    "drawing",
+                    "materials",
+                    "joints",
+                    "soft_body",
+                    "slicing",
+                ]),
+                "input" => Some(&[
+                    "layout",
+                    "variant",
+                    "options",
+                    "model",
+                    "rules",
+                    "repeat_delay",
+                    "repeat_rate",
+                    "tap_to_click",
+                    "natural_scroll",
+                    "left_handed",
+                    "disable_while_typing",
+                    "accel_speed",
+                    "accel_profile",
+                    "pointer_lock",
+                    "xwayland_pointer_lock",
+                    "tap_drag",
+                    "tap_button_map",
+                    "scroll_method",
+                    "click_method",
+                    "middle_emulation",
+                    "scroll_factor",
+                    "keyboard",
+                    "pointer",
+                    "touchpad",
+                    "devices",
+                ]),
+                _ => None,
+            };
+            if let Some(keys) = allowed {
+                for sk in sub.keys() {
+                    if !keys.contains(&sk.as_str()) {
+                        warnings.push(format!("unknown key '{k}.{sk}'"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
+    let t: Vec<char> = text.to_ascii_lowercase().chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn rule_matches(pattern: &str, value: &str) -> bool {
+    if pattern.is_empty() {
+        return false;
+    }
+    if pattern.contains('*') || pattern.contains('?') {
+        glob_match(pattern, value)
+    } else {
+        pattern.eq_ignore_ascii_case(value)
+    }
+}
+
+pub fn is_valid_color(s: &str) -> bool {
+    let hex = s.trim().trim_start_matches('#');
+    matches!(hex.len(), 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_valid_mode_str(s: &str) -> bool {
+    let (size, refresh) = s.split_once('@').map_or((s, None), |(a, b)| (a, Some(b)));
+    let Some((w, h)) = size.split_once('x') else {
+        return false;
+    };
+    w.parse::<u16>().is_ok()
+        && h.parse::<u16>().is_ok()
+        && refresh.is_none_or(|r| r.parse::<f64>().is_ok_and(|v| v > 0.0))
+}
+
+pub fn parse_transform(s: &str) -> Option<smithay::utils::Transform> {
+    use smithay::utils::Transform;
+    match s.trim().to_ascii_lowercase().as_str() {
+        "" | "normal" => Some(Transform::Normal),
+        "90" => Some(Transform::_90),
+        "180" => Some(Transform::_180),
+        "270" => Some(Transform::_270),
+        "flipped" => Some(Transform::Flipped),
+        "flipped-90" | "flipped_90" => Some(Transform::Flipped90),
+        "flipped-180" | "flipped_180" => Some(Transform::Flipped180),
+        "flipped-270" | "flipped_270" => Some(Transform::Flipped270),
+        _ => None,
+    }
+}
+
+/// `#rrggbb` / `#rrggbbaa` → linear RGBA 0..1. Invalid string → white.
 pub fn parse_color(s: &str) -> [f32; 4] {
     let hex = s.trim().trim_start_matches('#');
     let byte = |i: usize| {
@@ -279,44 +1093,81 @@ pub fn parse_color(s: &str) -> [f32; 4] {
     }
 }
 
-// ── Физика ─────────────────────────────────────────────────────────
+// ── General, Cursor & Layout ───────────────────────────────────────
 
-/// Параметры физического мира и тел окон.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeneralConfig {
+    pub gpu: Option<PathBuf>,
+    pub default_mode: String,
+    pub focus_follows_mouse: bool,
+    pub cursor_warp: bool,
+    pub default_binds: bool,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            gpu: None,
+            default_mode: "tiling".into(),
+            focus_follows_mouse: false,
+            cursor_warp: false,
+            default_binds: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CursorConfig {
+    pub theme: Option<String>,
+    pub size: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LayoutConfig {
+    pub gaps_in: i32,
+    pub gaps_out: i32,
+    pub default_split_ratio: f64,
+    pub smart_gaps: bool,
+    pub default_floating_size: [i32; 2],
+}
+
+impl Default for LayoutConfig {
+    fn default() -> Self {
+        Self {
+            gaps_in: 4,
+            gaps_out: 8,
+            default_split_ratio: 0.5,
+            smart_gaps: false,
+            default_floating_size: [800, 600],
+        }
+    }
+}
+
+// ── Physics ────────────────────────────────────────────────────────
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PhysicsConfig {
-    /// Шаг симуляции в секундах (обычно `1/60 ≈ 0.0166667`).
     pub physics_dt: f32,
-    /// Гравитация по Y (px/s²). Logical Y растёт вниз → положительная.
     pub gravity_y: f32,
-    /// Мировая Y-координата верхней грани пола. Не задано → нижний край
-    /// экрана в момент включения физики (раньше дефолт 2000 при экране
-    /// 1080 px уводил все окна за кадр).
     pub floor_y: Option<f32>,
-    /// Полуширина пола (cuboid half-extent по X).
     pub floor_half_w: f32,
-    /// Полутолщина пола (cuboid half-extent по Y).
     pub floor_half_h: f32,
-    /// Рисовать линию пола.
     pub floor_visible: bool,
     pub floor_color: String,
-    /// Два ряда точек в шахматном порядке под линией пола.
     pub floor_dots: bool,
-    /// Плотность коллайдера окна (масса ∝ площади).
     pub density: f32,
     pub linear_damping: f32,
     pub angular_damping: f32,
     pub friction: f32,
     pub restitution: f32,
-    /// Лимит скорости при drag мышью (px/s).
     pub max_drag_speed: f32,
-    /// Угловая скорость при удержании spin-клавиш (рад/с).
     pub spin_rate: f32,
-    /// Шаг камеры по стрелкам (px).
     pub camera_step: f64,
-    /// Коэффициент lerp камеры за кадр (0..1).
     pub camera_lerp: f64,
-    /// Границы зума камеры.
     pub zoom_min: f64,
     pub zoom_max: f64,
 }
@@ -347,22 +1198,436 @@ impl Default for PhysicsConfig {
     }
 }
 
-// ── Управление ─────────────────────────────────────────────────────
+// ── Keybindings & Legacy Controls ──────────────────────────────────
 
-/// Горячие клавиши. Все действия — с модификатором Super (Logo), кроме
-/// клавиш внутри активного инструмента (см. README).
-///
-/// Имена клавиш — как в XKB без префикса `KEY_`: `Return`, `Escape`, `a`,
-/// `Left`, `F1`, … Сравнение case-insensitive для букв.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BindAction {
+    Close,
+    Quit,
+    Reload,
+    Fullscreen,
+    ToggleFloating,
+    TogglePhysics,
+    FocusLeft,
+    FocusRight,
+    FocusUp,
+    FocusDown,
+    FocusNext,
+    FocusPrev,
+    MoveLeft,
+    MoveRight,
+    MoveUp,
+    MoveDown,
+    ResizeLeft,
+    ResizeRight,
+    ResizeUp,
+    ResizeDown,
+    ToggleSplit,
+    Equalize,
+    Workspace(usize),
+    WorkspaceNext,
+    WorkspacePrev,
+    MoveToWorkspace(usize),
+    MoveToWorkspaceAndFollow(usize),
+    FocusOutputNext,
+    MoveToOutputNext,
+    GravityNormal,
+    GravityTiling,
+    GravityZero,
+    FloatWindow,
+    DrawTool,
+    KnifeTool,
+    WeldWindows,
+    SpringWindows,
+    RopeWindows,
+    UnlinkWindow,
+    ToggleSoft,
+    RestoreWindow,
+    GatherWindows,
+    SaveSession,
+    CameraLeft,
+    CameraRight,
+    CameraUp,
+    CameraDown,
+    CameraZoomIn,
+    CameraZoomOut,
+    CameraReset,
+    SpinLeft,
+    SpinRight,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CommandBinding {
+    pub key: String,
+    #[serde(alias = "command")]
+    pub exec: Option<String>,
+    pub action: Option<BindAction>,
+}
+
+pub fn split_binding(binding: &str) -> Option<(Vec<&str>, &str)> {
+    let trimmed = binding.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(prefix) = trimmed.strip_suffix("++") {
+        let mods: Vec<&str> = prefix
+            .split('+')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        return Some((mods, "+"));
+    }
+    if trimmed == "+" {
+        return Some((Vec::new(), "+"));
+    }
+    let parts: Vec<&str> = trimmed.split('+').map(str::trim).collect();
+    let (key, mods) = parts.split_last()?;
+    if key.is_empty() {
+        return None;
+    }
+    Some((mods.to_vec(), *key))
+}
+
+fn binding_signature(binding: &str) -> Option<(bool, bool, bool, bool, String)> {
+    let (mods, key) = split_binding(binding)?;
+    let (mut logo, mut ctrl, mut alt, mut shift) = (false, false, false, false);
+    for m in mods {
+        match m.to_ascii_lowercase().as_str() {
+            "super" | "logo" | "mod4" => logo = true,
+            "ctrl" | "control" => ctrl = true,
+            "alt" | "mod1" => alt = true,
+            "shift" => shift = true,
+            _ => return None,
+        }
+    }
+    let sym = parse_keysym_name(key);
+    let norm_key = if sym != 0 {
+        format!("sym:{sym}")
+    } else {
+        key.to_ascii_lowercase()
+    };
+    Some((logo, ctrl, alt, shift, norm_key))
+}
+
+pub fn parse_keysym_name(key: &str) -> u32 {
+    use smithay::input::keyboard::xkb;
+    let key = match key {
+        "+" => "plus",
+        "-" => "minus",
+        "=" => "equal",
+        _ => key,
+    };
+    let sym = u32::from(xkb::keysym_from_name(key, xkb::KEYSYM_NO_FLAGS));
+    if sym != 0 {
+        return sym;
+    }
+    u32::from(xkb::keysym_from_name(key, xkb::KEYSYM_CASE_INSENSITIVE))
+}
+
+pub fn is_valid_binding_syntax(binding: &str) -> bool {
+    let Some((mods, key)) = split_binding(binding) else {
+        return false;
+    };
+    for m in mods {
+        if !matches!(
+            m.to_ascii_lowercase().as_str(),
+            "super" | "logo" | "mod4" | "ctrl" | "control" | "alt" | "mod1" | "shift"
+        ) {
+            return false;
+        }
+    }
+    parse_keysym_name(key) != 0
+}
+
+fn default_bindings(terminal: &str) -> Vec<CommandBinding> {
+    let mut out = vec![
+        CommandBinding {
+            key: "Super+Return".into(),
+            exec: Some(terminal.to_string()),
+            action: None,
+        },
+        CommandBinding {
+            key: "Super+w".into(),
+            exec: None,
+            action: Some(BindAction::Close),
+        },
+        CommandBinding {
+            key: "Super+q".into(),
+            exec: None,
+            action: Some(BindAction::Quit),
+        },
+        CommandBinding {
+            key: "Super+Escape".into(),
+            exec: None,
+            action: Some(BindAction::Quit),
+        },
+        CommandBinding {
+            key: "Super+f".into(),
+            exec: None,
+            action: Some(BindAction::Fullscreen),
+        },
+        CommandBinding {
+            key: "Super+v".into(),
+            exec: None,
+            action: Some(BindAction::ToggleFloating),
+        },
+        CommandBinding {
+            key: "Super+g".into(),
+            exec: None,
+            action: Some(BindAction::TogglePhysics),
+        },
+        CommandBinding {
+            key: "Super+F6".into(),
+            exec: None,
+            action: Some(BindAction::Reload),
+        },
+        CommandBinding {
+            key: "Super+Left".into(),
+            exec: None,
+            action: Some(BindAction::FocusLeft),
+        },
+        CommandBinding {
+            key: "Super+Right".into(),
+            exec: None,
+            action: Some(BindAction::FocusRight),
+        },
+        CommandBinding {
+            key: "Super+Up".into(),
+            exec: None,
+            action: Some(BindAction::FocusUp),
+        },
+        CommandBinding {
+            key: "Super+Down".into(),
+            exec: None,
+            action: Some(BindAction::FocusDown),
+        },
+        CommandBinding {
+            key: "Super+Tab".into(),
+            exec: None,
+            action: Some(BindAction::FocusNext),
+        },
+        CommandBinding {
+            key: "Super+Shift+Tab".into(),
+            exec: None,
+            action: Some(BindAction::FocusPrev),
+        },
+        CommandBinding {
+            key: "Super+Shift+Left".into(),
+            exec: None,
+            action: Some(BindAction::MoveLeft),
+        },
+        CommandBinding {
+            key: "Super+Shift+Right".into(),
+            exec: None,
+            action: Some(BindAction::MoveRight),
+        },
+        CommandBinding {
+            key: "Super+Shift+Up".into(),
+            exec: None,
+            action: Some(BindAction::MoveUp),
+        },
+        CommandBinding {
+            key: "Super+Shift+Down".into(),
+            exec: None,
+            action: Some(BindAction::MoveDown),
+        },
+        CommandBinding {
+            key: "Super+Ctrl+Left".into(),
+            exec: None,
+            action: Some(BindAction::ResizeLeft),
+        },
+        CommandBinding {
+            key: "Super+Ctrl+Right".into(),
+            exec: None,
+            action: Some(BindAction::ResizeRight),
+        },
+        CommandBinding {
+            key: "Super+Ctrl+Up".into(),
+            exec: None,
+            action: Some(BindAction::ResizeUp),
+        },
+        CommandBinding {
+            key: "Super+Ctrl+Down".into(),
+            exec: None,
+            action: Some(BindAction::ResizeDown),
+        },
+        CommandBinding {
+            key: "Super+t".into(),
+            exec: None,
+            action: Some(BindAction::ToggleSplit),
+        },
+        CommandBinding {
+            key: "Super+F1".into(),
+            exec: None,
+            action: Some(BindAction::GravityNormal),
+        },
+        CommandBinding {
+            key: "Super+F2".into(),
+            exec: None,
+            action: Some(BindAction::GravityTiling),
+        },
+        CommandBinding {
+            key: "Super+F3".into(),
+            exec: None,
+            action: Some(BindAction::FloatWindow),
+        },
+        CommandBinding {
+            key: "Super+F4".into(),
+            exec: None,
+            action: Some(BindAction::GravityZero),
+        },
+        CommandBinding {
+            key: "Super+F5".into(),
+            exec: None,
+            action: Some(BindAction::SaveSession),
+        },
+        CommandBinding {
+            key: "Super+p".into(),
+            exec: None,
+            action: Some(BindAction::DrawTool),
+        },
+        CommandBinding {
+            key: "Super+x".into(),
+            exec: None,
+            action: Some(BindAction::KnifeTool),
+        },
+        CommandBinding {
+            key: "Super+e".into(),
+            exec: None,
+            action: Some(BindAction::WeldWindows),
+        },
+        CommandBinding {
+            key: "Super+s".into(),
+            exec: None,
+            action: Some(BindAction::SpringWindows),
+        },
+        CommandBinding {
+            key: "Super+r".into(),
+            exec: None,
+            action: Some(BindAction::RopeWindows),
+        },
+        CommandBinding {
+            key: "Super+u".into(),
+            exec: None,
+            action: Some(BindAction::UnlinkWindow),
+        },
+        CommandBinding {
+            key: "Super+j".into(),
+            exec: None,
+            action: Some(BindAction::ToggleSoft),
+        },
+        CommandBinding {
+            key: "Super+z".into(),
+            exec: None,
+            action: Some(BindAction::RestoreWindow),
+        },
+        CommandBinding {
+            key: "Super+c".into(),
+            exec: None,
+            action: Some(BindAction::GatherWindows),
+        },
+        CommandBinding {
+            key: "Super+a".into(),
+            exec: None,
+            action: Some(BindAction::SpinLeft),
+        },
+        CommandBinding {
+            key: "Super+d".into(),
+            exec: None,
+            action: Some(BindAction::SpinRight),
+        },
+        CommandBinding {
+            key: "Super+minus".into(),
+            exec: None,
+            action: Some(BindAction::CameraZoomOut),
+        },
+        CommandBinding {
+            key: "Super+equal".into(),
+            exec: None,
+            action: Some(BindAction::CameraZoomIn),
+        },
+        CommandBinding {
+            key: "Super+BackSpace".into(),
+            exec: None,
+            action: Some(BindAction::CameraReset),
+        },
+    ];
+    for (idx, digit) in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"]
+        .into_iter()
+        .enumerate()
+    {
+        out.push(CommandBinding {
+            key: format!("Super+{digit}"),
+            exec: None,
+            action: Some(BindAction::Workspace(idx + 1)),
+        });
+        out.push(CommandBinding {
+            key: format!("Super+Shift+{digit}"),
+            exec: None,
+            action: Some(BindAction::MoveToWorkspace(idx + 1)),
+        });
+    }
+    out
+}
+
+fn bindings_from_controls(c: &ControlsConfig) -> Vec<CommandBinding> {
+    let mut out = Vec::new();
+    if !c.spawn_terminal.trim().is_empty() {
+        out.push(CommandBinding {
+            key: format!("Super+{}", c.spawn_terminal.trim()),
+            exec: Some(c.terminal.clone()),
+            action: None,
+        });
+    }
+    let mut add_action = |key: &str, action: BindAction| {
+        if !key.trim().is_empty() {
+            out.push(CommandBinding {
+                key: format!("Super+{}", key.trim()),
+                exec: None,
+                action: Some(action),
+            });
+        }
+    };
+    for q in &c.quit {
+        add_action(q, BindAction::Quit);
+    }
+    add_action(&c.close_window, BindAction::Close);
+    add_action(&c.toggle_physics, BindAction::TogglePhysics);
+    add_action(&c.spin_left, BindAction::SpinLeft);
+    add_action(&c.spin_right, BindAction::SpinRight);
+    add_action(&c.camera_left, BindAction::FocusLeft);
+    add_action(&c.camera_right, BindAction::FocusRight);
+    add_action(&c.camera_up, BindAction::FocusUp);
+    add_action(&c.camera_down, BindAction::FocusDown);
+    add_action(&c.fullscreen, BindAction::Fullscreen);
+    add_action(&c.gravity_normal, BindAction::GravityNormal);
+    add_action(&c.gravity_tiling, BindAction::GravityTiling);
+    add_action(&c.float_window, BindAction::FloatWindow);
+    add_action(&c.gravity_zero, BindAction::GravityZero);
+    add_action(&c.draw_tool, BindAction::DrawTool);
+    add_action(&c.knife_tool, BindAction::KnifeTool);
+    add_action(&c.weld_windows, BindAction::WeldWindows);
+    add_action(&c.spring_windows, BindAction::SpringWindows);
+    add_action(&c.rope_windows, BindAction::RopeWindows);
+    add_action(&c.unlink_window, BindAction::UnlinkWindow);
+    add_action(&c.toggle_soft, BindAction::ToggleSoft);
+    add_action(&c.restore_window, BindAction::RestoreWindow);
+    add_action(&c.gather_windows, BindAction::GatherWindows);
+    add_action(&c.save_session, BindAction::SaveSession);
+    add_action(&c.reload, BindAction::Reload);
+    add_action(&c.toggle_floating, BindAction::ToggleFloating);
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ControlsConfig {
-    /// Команда терминала для spawn (Super+Enter по умолчанию).
     pub terminal: String,
     pub spawn_terminal: String,
     pub quit: Vec<String>,
     pub close_window: String,
-    /// Тайлинг ↔ физика (плавный переход в обе стороны).
     pub toggle_physics: String,
     pub spin_left: String,
     pub spin_right: String,
@@ -370,39 +1635,20 @@ pub struct ControlsConfig {
     pub camera_right: String,
     pub camera_up: String,
     pub camera_down: String,
-    /// Окно на весь экран (тайлинг и физика) ↔ обратно.
     pub fullscreen: String,
-
-    // Режимы гравитации (концепт §1). Super+цифры заняты рабочими столами.
-    /// Режим 1: обычная гравитация (включает физику, если был тайлинг).
     pub gravity_normal: String,
-    /// Режим 2: гравитация выключена → окна плавно встают в тайлинг.
     pub gravity_tiling: String,
-    /// Режим 3: невесомость только для активного окна (переключатель).
     pub float_window: String,
-    /// Режим 4: невесомость для всех окон.
     pub gravity_zero: String,
-
-    // Инструменты (физический режим).
-    /// Рисование линий (концепт §2).
     pub draw_tool: String,
-    /// Нож — разрезание окна (концепт §7).
     pub knife_tool: String,
-    /// Сварка двух окон (концепт §4).
     pub weld_windows: String,
-    /// Пружина между окнами.
     pub spring_windows: String,
-    /// Верёвка между окнами.
     pub rope_windows: String,
-    /// Снять все связи/крепления активного окна.
     pub unlink_window: String,
-    /// Сделать активное окно мягким/жёстким (концепт §5).
     pub toggle_soft: String,
-    /// Вернуть форму окна и склеить разрезанные части.
     pub restore_window: String,
-    /// Собрать все разбросанные окна в кадр (физика).
     pub gather_windows: String,
-    /// Сохранить сессию прямо сейчас.
     pub save_session: String,
     pub reload: String,
     pub toggle_floating: String,
@@ -444,17 +1690,13 @@ impl Default for ControlsConfig {
 }
 
 impl ControlsConfig {
-    /// Совпадает ли keysym (u32 XKB) с именем из конфига.
     pub fn matches_key(name: &str, keysym: u32) -> bool {
         keysym_name(keysym)
             .map(|n| n.eq_ignore_ascii_case(name.trim()))
             .unwrap_or(false)
     }
 
-    /// Цифровой бинд по физической клавише верхнего ряда (evdev KEY_1..KEY_0):
-    /// работает с Shift и на раскладках, где цифры на втором уровне (AZERTY).
     pub fn matches_digit_key(name: &str, evdev: u32) -> bool {
-        // KEY_1 = 2 … KEY_9 = 10, KEY_0 = 11.
         let digit = match evdev {
             2..=10 => (b'1' + (evdev - 2) as u8) as char,
             11 => '0',
@@ -469,10 +1711,8 @@ impl ControlsConfig {
     }
 }
 
-/// Имя клавиши без префикса `KEY_` для известных биндов; иначе `None`.
 fn keysym_name(keysym: u32) -> Option<&'static str> {
     use smithay::input::keyboard::keysyms as xkb;
-    // Буквы a–z (и A–Z) → одна каноническая строка в нижнем регистре.
     const LETTERS: [&str; 26] = [
         "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r",
         "s", "t", "u", "v", "w", "x", "y", "z",
@@ -522,31 +1762,61 @@ fn keysym_name(keysym: u32) -> Option<&'static str> {
     })
 }
 
-// ── Рабочие столы ──────────────────────────────────────────────────
+// ── Workspaces ─────────────────────────────────────────────────────
 
-/// Верхний предел числа рабочих столов.
 pub const MAX_WORKSPACES: usize = 32;
 
-/// Рабочие столы: у каждого свои окна, тайлинг, физический мир и камера.
-/// `Super+1…9, 0` — перейти на стол 1–10, `Super+Shift+цифра` — перенести
-/// туда активное окно. Столы после десятого доступны только из панели
-/// (waybar, модуль `ext/workspaces`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkspacesConfig {
-    /// Сколько рабочих столов (1–32).
     pub count: usize,
+    pub names: Vec<String>,
 }
 
 impl Default for WorkspacesConfig {
     fn default() -> Self {
-        Self { count: 5 }
+        Self {
+            count: 5,
+            names: Vec::new(),
+        }
     }
 }
 
-// ── Ввод ───────────────────────────────────────────────────────────
+// ── Input & Devices ────────────────────────────────────────────────
 
-/// Мышь в играх.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceInputOverrides {
+    pub tap_to_click: Option<bool>,
+    pub tap_drag: Option<bool>,
+    pub tap_button_map: Option<String>,
+    pub natural_scroll: Option<bool>,
+    pub left_handed: Option<bool>,
+    pub disable_while_typing: Option<bool>,
+    pub accel_speed: Option<f64>,
+    pub accel_profile: Option<String>,
+    pub scroll_method: Option<String>,
+    pub click_method: Option<String>,
+    pub middle_emulation: Option<bool>,
+    pub scroll_factor: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedDeviceInput {
+    pub tap_to_click: bool,
+    pub tap_drag: bool,
+    pub tap_button_map: Option<String>,
+    pub natural_scroll: bool,
+    pub left_handed: bool,
+    pub disable_while_typing: bool,
+    pub accel_speed: f64,
+    pub accel_profile: Option<String>,
+    pub scroll_method: Option<String>,
+    pub click_method: Option<String>,
+    pub middle_emulation: bool,
+    pub scroll_factor: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InputConfig {
@@ -558,27 +1828,22 @@ pub struct InputConfig {
     pub repeat_delay: i32,
     pub repeat_rate: i32,
     pub tap_to_click: bool,
+    pub tap_drag: bool,
+    pub tap_button_map: Option<String>,
     pub natural_scroll: bool,
     pub left_handed: bool,
     pub disable_while_typing: bool,
     pub accel_speed: f64,
     pub accel_profile: Option<String>,
-    /// Протоколы относительной мыши и захвата указателя
-    /// (`zwp_relative_pointer`, `zwp_pointer_constraints`).
-    ///
-    /// С ними XWayland эмулирует «вернуть курсор в центр» у X11-игр (TF2 и
-    /// другие на SDL, Wine/Proton) и шлёт «сырые» движения мыши, а
-    /// Wayland-игры (SDL3/GLFW) получают обзор мышью. `false` — как в версиях
-    /// до рабочих столов: XWayland видит только абсолютный курсор, возврат в
-    /// центр не работает и камеру тянет к курсору композитора (для
-    /// диагностики). Применяется при запуске WM.
+    pub scroll_method: Option<String>,
+    pub click_method: Option<String>,
+    pub middle_emulation: bool,
+    pub scroll_factor: f64,
     pub pointer_lock: bool,
-    /// Показывать ли захват указателя XWayland. По умолчанию да, как в
-    /// Hyprland и sway: XWayland тогда эмулирует «вернуть курсор в центр» у
-    /// X11-игр. `false` — X11-игры получают только «сырые» движения мыши
-    /// (игры, которые возвращают курсор в центр сами, так не работают).
-    /// Wayland-игры захват получают всегда (если `pointer_lock = true`).
     pub xwayland_pointer_lock: bool,
+    pub pointer: DeviceInputOverrides,
+    pub touchpad: DeviceInputOverrides,
+    pub devices: HashMap<String, DeviceInputOverrides>,
 }
 
 impl InputConfig {
@@ -591,36 +1856,75 @@ impl InputConfig {
             rules: &self.rules,
         }
     }
-}
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CommandBinding {
-    pub key: String,
-    pub command: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct StartupConfig {
-    pub commands: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct OutputConfig {
-    pub mode: String,
-    pub scale: f64,
-    pub position: Option<[i32; 2]>,
-    pub disabled: bool,
-}
-impl Default for OutputConfig {
-    fn default() -> Self {
-        Self {
-            mode: "preferred".into(),
-            scale: 1.0,
-            position: None,
-            disabled: false,
+    pub fn resolve_for_device(&self, name: &str, is_touchpad: bool) -> ResolvedDeviceInput {
+        let mut r = ResolvedDeviceInput {
+            tap_to_click: self.tap_to_click,
+            tap_drag: self.tap_drag,
+            tap_button_map: self.tap_button_map.clone(),
+            natural_scroll: self.natural_scroll,
+            left_handed: self.left_handed,
+            disable_while_typing: self.disable_while_typing,
+            accel_speed: self.accel_speed,
+            accel_profile: self.accel_profile.clone(),
+            scroll_method: self.scroll_method.clone(),
+            click_method: self.click_method.clone(),
+            middle_emulation: self.middle_emulation,
+            scroll_factor: self.scroll_factor,
+        };
+        let apply = |dst: &mut ResolvedDeviceInput, o: &DeviceInputOverrides| {
+            if let Some(v) = o.tap_to_click {
+                dst.tap_to_click = v;
+            }
+            if let Some(v) = o.tap_drag {
+                dst.tap_drag = v;
+            }
+            if let Some(v) = &o.tap_button_map {
+                dst.tap_button_map = Some(v.clone());
+            }
+            if let Some(v) = o.natural_scroll {
+                dst.natural_scroll = v;
+            }
+            if let Some(v) = o.left_handed {
+                dst.left_handed = v;
+            }
+            if let Some(v) = o.disable_while_typing {
+                dst.disable_while_typing = v;
+            }
+            if let Some(v) = o.accel_speed
+                && v.is_finite()
+            {
+                dst.accel_speed = v.clamp(-1.0, 1.0);
+            }
+            if let Some(v) = &o.accel_profile {
+                dst.accel_profile = Some(v.clone());
+            }
+            if let Some(v) = &o.scroll_method {
+                dst.scroll_method = Some(v.clone());
+            }
+            if let Some(v) = &o.click_method {
+                dst.click_method = Some(v.clone());
+            }
+            if let Some(v) = o.middle_emulation {
+                dst.middle_emulation = v;
+            }
+            if let Some(v) = o.scroll_factor
+                && v.is_finite()
+                && v > 0.0
+            {
+                dst.scroll_factor = v.clamp(0.05, 10.0);
+            }
+        };
+        apply(&mut r, if is_touchpad { &self.touchpad } else { &self.pointer });
+        if let Some(dev_override) = self
+            .devices
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v)
+        {
+            apply(&mut r, dev_override);
         }
+        r
     }
 }
 
@@ -635,30 +1939,99 @@ impl Default for InputConfig {
             repeat_delay: 200,
             repeat_rate: 25,
             tap_to_click: true,
+            tap_drag: true,
+            tap_button_map: None,
             natural_scroll: false,
             left_handed: false,
             disable_while_typing: true,
             accel_speed: 0.0,
             accel_profile: None,
+            scroll_method: None,
+            click_method: None,
+            middle_emulation: false,
+            scroll_factor: 1.0,
             pointer_lock: true,
             xwayland_pointer_lock: true,
+            pointer: DeviceInputOverrides::default(),
+            touchpad: DeviceInputOverrides::default(),
+            devices: HashMap::new(),
         }
     }
 }
 
-// ── Режимы гравитации ──────────────────────────────────────────────
+// ── Window Rules, Startup & Outputs ────────────────────────────────
 
-/// Режимы гравитации (концепт §1). `physics.gravity_y` — режим 1.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowRule {
+    pub app_id: Option<String>,
+    pub title: Option<String>,
+    pub instance: Option<String>,
+    pub xwayland: Option<bool>,
+    pub floating: Option<bool>,
+    pub fullscreen: Option<bool>,
+    pub workspace: Option<usize>,
+    pub size: Option<[i32; 2]>,
+    pub physics_weight: Option<f32>,
+    pub physics_body: Option<BodyKind>,
+    pub physics_weightless: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MatchedWindowRules {
+    pub floating: Option<bool>,
+    pub fullscreen: Option<bool>,
+    pub workspace: Option<usize>,
+    pub size: Option<[i32; 2]>,
+    pub physics_weight: Option<f32>,
+    pub physics_body: Option<BodyKind>,
+    pub physics_weightless: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StartupConfig {
+    pub commands: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutputConfig {
+    pub mode: String,
+    pub scale: f64,
+    pub position: Option<[i32; 2]>,
+    pub transform: String,
+    pub vrr: bool,
+    pub disabled: bool,
+}
+
+impl Default for OutputConfig {
+    fn default() -> Self {
+        Self {
+            mode: "preferred".into(),
+            scale: 1.0,
+            position: None,
+            transform: "normal".into(),
+            vrr: false,
+            disabled: false,
+        }
+    }
+}
+
+impl OutputConfig {
+    pub fn wl_transform(&self) -> smithay::utils::Transform {
+        parse_transform(&self.transform).unwrap_or(smithay::utils::Transform::Normal)
+    }
+}
+
+// ── Gravity Modes, Drawing, Materials, Joints, SoftBody, Slicing ───
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GravityModesConfig {
-    /// Режим 2: длительность плавного перехода физика ↔ тайлинг, сек.
     pub freeze_transition_secs: f32,
-    /// Порог скорости (px/s), ниже которого окно считается «улёгшимся».
     pub freeze_settle_speed: f32,
-    /// Режим 4: гравитация во время полной невесомости (обычно 0.0).
     pub weightless_gravity_y: f32,
-    /// Затухание в невесомости: меньше → окна дольше плывут по инерции.
     pub weightless_linear_damping: f32,
 }
 
@@ -673,21 +2046,13 @@ impl Default for GravityModesConfig {
     }
 }
 
-// ── Рисование линий ────────────────────────────────────────────────
-
-/// Рисование линий курсором (концепт §2).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DrawingConfig {
-    /// Минимальное расстояние между соседними точками линии (px).
     pub min_point_spacing: f32,
-    /// Толщина коллайдера, если материал её не задаёт (px).
     pub default_thickness: f32,
-    /// Максимальное число точек в одной линии.
     pub max_points: u32,
-    /// Цвет превью во время рисования.
     pub preview_color: String,
-    /// Материал, выбранный при первом включении инструмента.
     pub default_material: String,
 }
 
@@ -703,7 +2068,6 @@ impl Default for DrawingConfig {
     }
 }
 
-/// Материалы нарисованных линий (концепт §2).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MaterialsConfig {
@@ -713,7 +2077,6 @@ pub struct MaterialsConfig {
     pub rope: RopeMaterialConfig,
 }
 
-/// Сталь (пол/полка) — обычная твёрдая линия.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SteelMaterialConfig {
@@ -734,7 +2097,6 @@ impl Default for SteelMaterialConfig {
     }
 }
 
-/// Клей: окно приклеивается при касании и отрывается сильным рывком мышью.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GlueMaterialConfig {
@@ -742,9 +2104,6 @@ pub struct GlueMaterialConfig {
     pub restitution: f32,
     pub thickness: f32,
     pub color: String,
-    /// Порог отрыва: изменение скорости окна за шаг (px/s), которое шов
-    /// клея должен «погасить», чтобы удержать окно. Сильнее тянешь мышью —
-    /// окно отрывается. Собственный вес окна (~25 px/s за шаг) не отрывает.
     pub detach_force: f32,
 }
 
@@ -760,7 +2119,6 @@ impl Default for GlueMaterialConfig {
     }
 }
 
-/// Батут — высокое `restitution`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrampolineMaterialConfig {
@@ -781,21 +2139,15 @@ impl Default for TrampolineMaterialConfig {
     }
 }
 
-/// Верёвка — цепочка коротких тел на шарнирах.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RopeMaterialConfig {
-    /// Длина одного звена (px); нарисованная линия разбивается на звенья.
     pub segment_length: f32,
-    /// Максимум звеньев в одной верёвке.
     pub segment_count: u32,
     pub thickness: f32,
     pub color: String,
-    /// Жёсткость шарниров 0..1 (1 — нерастяжимая цепь).
     pub joint_stiffness: f32,
-    /// Какие концы нарисованной верёвки закреплены: "start", "both", "none".
     pub pin: String,
-    /// Свободный конец цепляется за окно, которое к нему поднесли мышью.
     pub hook_windows: bool,
 }
 
@@ -813,8 +2165,6 @@ impl Default for RopeMaterialConfig {
     }
 }
 
-// ── Связи между окнами ─────────────────────────────────────────────
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct JointsConfig {
@@ -823,24 +2173,17 @@ pub struct JointsConfig {
     pub rope: RopeJointConfig,
 }
 
-/// Сварка — монолит из двух окон.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WeldJointConfig {
-    /// Порог разрушения шва в тех же единицах, что `glue.detach_force`
-    /// (px/s за шаг). `0.0` = неразрушимый.
     pub break_force: f32,
 }
 
-/// Пружина.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SpringJointConfig {
-    /// Жёсткость (на единицу массы окна, 1/s²).
     pub stiffness: f32,
-    /// Демпфирование (на единицу массы окна, 1/s).
     pub damping: f32,
-    /// Длина покоя (px). `0` → текущее расстояние между точками крепления.
     pub rest_length: f32,
     pub color: String,
 }
@@ -856,13 +2199,10 @@ impl Default for SpringJointConfig {
     }
 }
 
-/// Верёвка между окнами. По умолчанию проходит сквозь скреплённые окна.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RopeJointConfig {
     pub segment_length: f32,
-    /// Максимальная длина (px). Верёвка создаётся с длиной = расстояние × 1.1,
-    /// но не длиннее этого значения.
     pub max_length: f32,
     pub collides_with_linked_windows: bool,
 }
@@ -877,26 +2217,15 @@ impl Default for RopeJointConfig {
     }
 }
 
-// ── Мягкие тела ────────────────────────────────────────────────────
-
-/// Мягкие тела / деформация окон (концепт §5–6).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SoftBodyConfig {
-    /// Мягкость мягкого окна (`toggle_soft`): `0.0` — жёсткое, `1.0` —
-    /// совсем податливое.
     pub softness: f32,
-    /// Насколько сильно мягкое окно сплющивается при ударе.
     pub impact_squash: f32,
-    /// Насколько вытягивание мягкого окна мышью остаётся навсегда (0..1).
     pub plasticity: f32,
-    /// Мягкость желейного окна: оно колышется и всегда возвращает форму.
     pub jelly_softness: f32,
-    /// Насколько сильно желейное окно сплющивается при ударе.
     pub jelly_impact_squash: f32,
-    /// Число сегментов сетки по каждой стороне окна.
     pub mesh_resolution: u32,
-    /// Обратное проецирование курсора через искривлённую сетку (концепт §6).
     pub text_reprojection: bool,
 }
 
@@ -914,16 +2243,10 @@ impl Default for SoftBodyConfig {
     }
 }
 
-// ── Слайсинг ───────────────────────────────────────────────────────
-
-/// Слайсинг окон (концепт §7).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SlicingConfig {
-    /// Минимальная толщина кусочка от линии разреза (px). 0 — без
-    /// ограничения: отбрасываются только вырожденные (меньше 1 px²).
     pub min_piece_size: f32,
-    /// Расстояние, на которое части расходятся после разреза (px).
     pub cut_gap: f32,
 }
 
@@ -936,22 +2259,15 @@ impl Default for SlicingConfig {
     }
 }
 
-// ── Сессия ─────────────────────────────────────────────────────────
-
-/// Сохранение/восстановление сессии (концепт §3).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionConfig {
     pub enabled: bool,
     pub autosave: bool,
     pub autosave_interval_secs: u32,
-    /// Пусто = `$XDG_STATE_HOME/sandboxWM/session.<ext>`.
     pub save_path: String,
-    /// `"toml"` или `"json"`.
     pub format: String,
-    /// Перезапускать приложения, окна которых были открыты.
     pub restore_apps: bool,
-    /// Сколько секунд ждать окна перезапущенных приложений.
     pub restore_timeout_secs: u32,
 }
 
@@ -969,18 +2285,12 @@ impl Default for SessionConfig {
     }
 }
 
-// ── Свойства окон ──────────────────────────────────────────────────
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WindowPropsConfig {
-    /// Множитель плотности (веса) для новых окон.
     pub default_weight: f32,
-    /// Мягкость новых окон (0 — жёсткие).
     pub default_softness: f32,
-    /// Разрешить overrides из `[window_props.apps."<app_id>"]`.
     pub allow_overrides: bool,
-    /// Свойства конкретных приложений по app_id / X11-классу.
     pub apps: HashMap<String, WindowOverride>,
 }
 
@@ -995,34 +2305,25 @@ impl Default for WindowPropsConfig {
     }
 }
 
-/// Тело окна в физике (концепт §5).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BodyKind {
-    /// Жёсткое: не мнётся.
     #[default]
     Rigid,
-    /// Мягкое: мнётся и вытягивается, деформация частично остаётся.
     Soft,
-    /// Желе: колышется от ударов и рывков, всегда возвращает форму.
     Jelly,
 }
 
-/// Override свойств окна. Незаданное поле берётся из дефолтов.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WindowOverride {
     pub weight: Option<f32>,
-    /// Мягкость: больше 0 — окно мягкое (если не задано `body`).
     pub softness: Option<f32>,
-    /// Тело окна: `"rigid"`, `"soft"` или `"jelly"`.
     pub body: Option<BodyKind>,
-    /// Окно стартует в невесомости (режим 3).
     pub floating: Option<bool>,
 }
 
 impl WindowOverride {
-    /// Тело нового окна: `body`, иначе мягкое при `softness > 0`.
     pub fn body_kind(&self) -> BodyKind {
         self.body.unwrap_or(if self.softness.unwrap_or(0.0) > 0.0 {
             BodyKind::Soft
@@ -1032,22 +2333,14 @@ impl WindowOverride {
     }
 }
 
-// ── Рендер ─────────────────────────────────────────────────────────
-
-/// Рендер. Используется GLES через Smithay (деформируемые окна рисуются
-/// собственным mesh-шейдером поверх того же GLES-контекста).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RenderingConfig {
-    /// Цвет фона рабочего стола.
     pub background: String,
-    /// Толщина обводки окон (px, 0 — без обводки). В тайлинге не больше
-    /// отступа между окнами.
     pub border_width: f32,
-    /// Цвет обводки неактивных окон.
     pub border_color: String,
-    /// Цвет обводки активного окна.
     pub border_active_color: String,
+    pub border_floating_color: String,
 }
 
 impl Default for RenderingConfig {
@@ -1057,6 +2350,7 @@ impl Default for RenderingConfig {
             border_width: 2.0,
             border_color: "#4a4e5e".into(),
             border_active_color: "#7aa2f7".into(),
+            border_floating_color: "#bb9af7".into(),
         }
     }
 }
@@ -1072,12 +2366,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("a.conf"),
-            "[physics]\ngravity_y = 10.0\n[gravity_modes]\nweightless_gravity_y = 1.0\n",
+            "[physics]\ngravity_y = 10.0\n[gravity_modes]\nweightless_gravity_y = 1.0\n[[binds]]\nkey = \"Super+a\"\ncommand = \"a\"\n",
         )
         .unwrap();
         std::fs::write(
             dir.join("b.conf"),
-            "[gravity_modes]\nfreeze_transition_secs = 2.0\n[controls]\nterminal = \"foot\"\n",
+            "[gravity_modes]\nfreeze_transition_secs = 2.0\n[controls]\nterminal = \"foot\"\n[[binds]]\nkey = \"Super+b\"\ncommand = \"b\"\n",
         )
         .unwrap();
         std::fs::write(dir.join("c.conf"), "this is not toml [[[").unwrap();
@@ -1086,10 +2380,88 @@ mod tests {
         assert_eq!(cfg.gravity_modes.weightless_gravity_y, 1.0);
         assert_eq!(cfg.gravity_modes.freeze_transition_secs, 2.0);
         assert_eq!(cfg.controls.terminal, "foot");
+        assert_eq!(cfg.binds.len(), 2, "arrays must append across files");
         assert!(
             Config::read_dir(&dir, true).is_err(),
             "a live reload must reject the entire invalid edit"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_toml_with_includes_and_nested_sections() {
+        let dir = std::env::temp_dir().join(format!("sandboxwm-toml-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("conf.d")).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            r##"
+include = ["conf.d/*.toml"]
+[general]
+focus_follows_mouse = true
+[appearance]
+background = "#11111b"
+border_floating_color = "#cba6f7"
+[layout]
+gaps_in = 6
+gaps_out = 12
+[physics]
+gravity_y = 900.0
+[physics.gravity]
+weightless_gravity_y = -50.0
+[input.keyboard]
+layout = "us,ru"
+[input.touchpad]
+natural_scroll = true
+[[binds]]
+key = "Super+space"
+exec = "fuzzel"
+"##,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("conf.d/extra.toml"),
+            r#"
+[[binds]]
+key = "Super+Shift+q"
+action = "quit"
+[[window_rules]]
+app_id = "*pavucontrol*"
+floating = true
+"#,
+        )
+        .unwrap();
+
+        let cfg = Config::load_from_file(&dir.join("config.toml"), true).unwrap();
+        assert!(cfg.general.focus_follows_mouse);
+        assert_eq!(cfg.rendering.background, "#11111b");
+        assert_eq!(cfg.rendering.border_floating_color, "#cba6f7");
+        assert_eq!(cfg.layout.gaps_in, 6);
+        assert_eq!(cfg.physics.gravity_y, 900.0);
+        assert_eq!(cfg.gravity_modes.weightless_gravity_y, -50.0);
+        assert_eq!(cfg.input.layout, "us,ru");
+        assert!(cfg.input.resolve_for_device("Touchpad", true).natural_scroll);
+        assert!(!cfg.input.resolve_for_device("Mouse", false).natural_scroll);
+        assert_eq!(cfg.binds.len(), 2);
+        assert_eq!(cfg.binds[1].action, Some(BindAction::Quit));
+        let matched = cfg.match_window_rules("org.pulseaudio.pavucontrol", "", "", false);
+        assert_eq!(matched.floating, Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_keys_produce_warnings() {
+        let dir = std::env::temp_dir().join(format!("sandboxwm-warn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            "typo_root = 1\n[physics]\ngrvity_y = 100.0\n",
+        )
+        .unwrap();
+        let cfg = Config::load_from_file(&dir.join("config.toml"), true).unwrap();
+        assert!(cfg.warnings.iter().any(|w| w.contains("typo_root")));
+        assert!(cfg.warnings.iter().any(|w| w.contains("physics.grvity_y")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1126,17 +2498,20 @@ position = [-2048, 0]
         assert_eq!(cfg.outputs["DP-1"].scale, 1.0);
         assert_eq!(cfg.outputs["DP-1"].position, Some([-2048, 0]));
         let loaded: Config = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
-        assert_eq!(loaded.binds[0].command, "fuzzel");
+        assert_eq!(loaded.binds[0].exec.as_deref(), Some("fuzzel"));
         assert_eq!(loaded.input.layout, "us,ru");
     }
 
     #[test]
     fn shipped_config_loads() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("config");
-        let cfg = Config::load_from_dir(&dir).unwrap();
-        assert_eq!(cfg.controls.toggle_physics, "g");
+        let cfg = if dir.join("config.toml").is_file() {
+            Config::load_from_file(&dir.join("config.toml"), true).unwrap()
+        } else {
+            Config::load_from_dir(&dir).unwrap()
+        };
         assert_eq!(cfg.workspaces.count, 5);
-        assert_eq!(cfg.controls.gravity_normal, "F1");
+        assert!(cfg.warnings.is_empty(), "warnings: {:?}", cfg.warnings);
     }
 
     #[test]

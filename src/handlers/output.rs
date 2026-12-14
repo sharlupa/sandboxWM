@@ -7,10 +7,10 @@ use crate::state::AppState;
 impl OutputHandler for AppState {
     fn output_bound(
         &mut self,
-        _output: smithay::output::Output,
+        output: smithay::output::Output,
         wl_output: smithay::reexports::wayland_server::protocol::wl_output::WlOutput,
     ) {
-        self.ext_workspace_output_bound(&wl_output);
+        self.ext_workspace_output_bound(&output, &wl_output);
     }
 }
 smithay::delegate_output!(AppState);
@@ -94,3 +94,6 @@ impl crate::output_manager::OutputManagerHandler for AppState {
 
 crate::delegate_screencopy!(AppState);
 crate::delegate_output_manager!(AppState);
+crate::delegate_foreign_toplevel!(AppState);
+crate::delegate_output_power!(AppState);
+crate::delegate_gamma_control!(AppState);

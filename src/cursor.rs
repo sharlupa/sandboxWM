@@ -138,6 +138,37 @@ impl CursorRenderer {
         }
     }
 
+    /// Updates cursor theme/size from config (`[cursor]`) and clears caches if changed.
+    pub fn reload(&mut self, theme: Option<&str>, size: Option<u32>) {
+        let new_theme = theme
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                std::env::var("XCURSOR_THEME")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "default".to_string());
+        let new_size = size
+            .or_else(|| {
+                std::env::var("XCURSOR_SIZE")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .filter(|&s| s > 0)
+            })
+            .unwrap_or(DEFAULT_CURSOR_SIZE)
+            .clamp(8, 256);
+        if self.theme_name != new_theme || self.size != new_size {
+            self.theme_name = new_theme;
+            self.size = new_size;
+            self.theme = None;
+            self.named.clear();
+            self.fallback.clear();
+            self.last = None;
+        }
+    }
+
     /// Элементы курсора для указателя в `location` (логические координаты
     /// выхода) при масштабе `scale`. Порядок — front-to-back, как ждёт
     /// `render_frame`: вставляйте их в НАЧАЛО общего вектора элементов.

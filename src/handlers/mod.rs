@@ -7,6 +7,7 @@
 
 mod compositor;
 mod output;
+mod protocols;
 mod seat;
 mod sync;
 mod xdg_shell;

@@ -10,8 +10,16 @@ mod keyboard;
 pub mod pointer;
 
 use smithay::backend::input::{
-    AbsolutePositionEvent, Axis, Event, InputBackend, InputEvent, PointerAxisEvent,
+    AbsolutePositionEvent, Axis, Event, GestureBeginEvent, GestureEndEvent,
+    GesturePinchUpdateEvent, GestureSwipeUpdateEvent, InputBackend, InputEvent, PointerAxisEvent,
     PointerButtonEvent, PointerMotionEvent, TouchEvent,
+};
+use smithay::input::pointer::{
+    GestureHoldBeginEvent as PointerHoldBeginEvent, GestureHoldEndEvent as PointerHoldEndEvent,
+    GesturePinchBeginEvent as PointerPinchBeginEvent, GesturePinchEndEvent as PointerPinchEndEvent,
+    GesturePinchUpdateEvent as PointerPinchUpdateEvent,
+    GestureSwipeBeginEvent as PointerSwipeBeginEvent, GestureSwipeEndEvent as PointerSwipeEndEvent,
+    GestureSwipeUpdateEvent as PointerSwipeUpdateEvent,
 };
 
 use crate::state::AppState;
@@ -111,8 +119,8 @@ pub fn process_event<B: InputBackend>(state: &mut AppState, event: InputEvent<B>
         InputEvent::PointerAxis { event } => {
             pointer::handle_pointer_axis(
                 state,
-                event.amount(Axis::Horizontal).unwrap_or(0.0),
-                event.amount(Axis::Vertical).unwrap_or(0.0),
+                event.amount(Axis::Horizontal),
+                event.amount(Axis::Vertical),
                 event.amount_v120(Axis::Horizontal),
                 event.amount_v120(Axis::Vertical),
                 event.source(),
@@ -126,6 +134,102 @@ pub fn process_event<B: InputBackend>(state: &mut AppState, event: InputEvent<B>
                 event.state(),
                 event.time_msec(),
             );
+        }
+        InputEvent::GestureSwipeBegin { event } => {
+            if let Some(ptr) = state.seat.get_pointer() {
+                ptr.gesture_swipe_begin(
+                    state,
+                    &PointerSwipeBeginEvent {
+                        serial: smithay::utils::SERIAL_COUNTER.next_serial(),
+                        time: event.time_msec(),
+                        fingers: event.fingers(),
+                    },
+                );
+            }
+        }
+        InputEvent::GestureSwipeUpdate { event } => {
+            if let Some(ptr) = state.seat.get_pointer() {
+                ptr.gesture_swipe_update(
+                    state,
+                    &PointerSwipeUpdateEvent {
+                        time: event.time_msec(),
+                        delta: event.delta(),
+                    },
+                );
+            }
+        }
+        InputEvent::GestureSwipeEnd { event } => {
+            if let Some(ptr) = state.seat.get_pointer() {
+                ptr.gesture_swipe_end(
+                    state,
+                    &PointerSwipeEndEvent {
+                        serial: smithay::utils::SERIAL_COUNTER.next_serial(),
+                        time: event.time_msec(),
+                        cancelled: event.cancelled(),
+                    },
+                );
+            }
+        }
+        InputEvent::GesturePinchBegin { event } => {
+            if let Some(ptr) = state.seat.get_pointer() {
+                ptr.gesture_pinch_begin(
+                    state,
+                    &PointerPinchBeginEvent {
+                        serial: smithay::utils::SERIAL_COUNTER.next_serial(),
+                        time: event.time_msec(),
+                        fingers: event.fingers(),
+                    },
+                );
+            }
+        }
+        InputEvent::GesturePinchUpdate { event } => {
+            if let Some(ptr) = state.seat.get_pointer() {
+                ptr.gesture_pinch_update(
+                    state,
+                    &PointerPinchUpdateEvent {
+                        time: event.time_msec(),
+                        delta: event.delta(),
+                        scale: event.scale(),
+                        rotation: event.rotation(),
+                    },
+                );
+            }
+        }
+        InputEvent::GesturePinchEnd { event } => {
+            if let Some(ptr) = state.seat.get_pointer() {
+                ptr.gesture_pinch_end(
+                    state,
+                    &PointerPinchEndEvent {
+                        serial: smithay::utils::SERIAL_COUNTER.next_serial(),
+                        time: event.time_msec(),
+                        cancelled: event.cancelled(),
+                    },
+                );
+            }
+        }
+        InputEvent::GestureHoldBegin { event } => {
+            if let Some(ptr) = state.seat.get_pointer() {
+                ptr.gesture_hold_begin(
+                    state,
+                    &PointerHoldBeginEvent {
+                        serial: smithay::utils::SERIAL_COUNTER.next_serial(),
+                        time: event.time_msec(),
+                        fingers: event.fingers(),
+                    },
+                );
+            }
+        }
+        InputEvent::GestureHoldEnd { event } => {
+            if let Some(ptr) = state.seat.get_pointer() {
+                ptr.gesture_hold_end(
+                    state,
+                    &PointerHoldEndEvent {
+                        serial: smithay::utils::SERIAL_COUNTER.next_serial(),
+                        time: event.time_msec(),
+                        cancelled: event.cancelled(),
+                    },
+                );
+            }
         }
         _ => {}
     }

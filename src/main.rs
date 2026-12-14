@@ -5,6 +5,8 @@ pub mod ext_workspace;
 pub mod floating;
 pub mod focus;
 pub mod fullscreen;
+pub mod foreign_toplevel;
+pub mod gamma_control;
 pub mod handlers;
 pub mod input;
 pub mod ipc;
@@ -13,6 +15,7 @@ pub mod layout;
 pub mod lock;
 pub mod mesh_render;
 pub mod output_manager;
+pub mod output_power;
 pub mod outputs;
 pub mod overlay;
 pub mod physics;
@@ -29,24 +32,108 @@ pub mod xwm;
 
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::winit::{self, WinitEvent};
-use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
-use smithay::reexports::calloop::{EventLoop, Interest, PostAction, generic::Generic};
+use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
+use smithay::reexports::calloop::{
+    EventLoop, Interest, PostAction, generic::Generic, timer::TimeoutAction, timer::Timer,
+};
 use smithay::reexports::wayland_server::Display;
 use smithay::utils::Transform;
 use smithay::wayland::socket::ListeningSocketSource;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::state::{AppState, ClientState};
 
+fn print_help() {
+    println!(
+        "sandboxWM {} — Wayland compositor with BSP tiling and a 2D physics sandbox
+
+USAGE:
+    sandboxWM [OPTIONS]
+    sandboxWM check [--config <PATH>]
+    sandboxWM msg <COMMAND...>
+
+OPTIONS:
+    -c, --config <PATH>   Use config file or legacy *.conf directory
+    -h, --help            Print help information
+    -V, --version         Print version information",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+enum CliCommand {
+    Run,
+    Check,
+    Msg(Vec<String>),
+}
+
+fn parse_cli() -> Result<CliCommand, Box<dyn std::error::Error>> {
+    let mut args = std::env::args().skip(1).peekable();
+    let mut config_path: Option<std::path::PathBuf> = None;
+    let mut cmd = CliCommand::Run;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print_help();
+                std::process::exit(0);
+            }
+            "-V" | "--version" => {
+                println!("sandboxWM {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            "-c" | "--config" => {
+                let p = args
+                    .next()
+                    .ok_or_else(|| format!("{arg} requires a path argument"))?;
+                config_path = Some(std::path::PathBuf::from(p));
+            }
+            "check" => {
+                cmd = CliCommand::Check;
+            }
+            "msg" => {
+                let rest: Vec<String> = args.collect();
+                cmd = CliCommand::Msg(rest);
+                break;
+            }
+            other => {
+                return Err(format!("unknown argument '{other}' (try --help)").into());
+            }
+        }
+    }
+    if let Some(p) = config_path {
+        crate::config::set_config_override(p);
+    }
+    Ok(cmd)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().is_some_and(|a| a == "msg") {
-        return crate::ipc::client(&args[1..]);
+    match parse_cli()? {
+        CliCommand::Msg(rest) => return crate::ipc::client(&rest),
+        CliCommand::Check => {
+            let report = crate::config::Config::check();
+            if let Some(src) = &report.source {
+                println!("Config source: {}", src.display_path().display());
+            }
+            for w in &report.warnings {
+                eprintln!("warning: {w}");
+            }
+            for e in &report.errors {
+                eprintln!("error: {e}");
+            }
+            if !report.errors.is_empty() {
+                std::process::exit(1);
+            }
+            println!("OK");
+            return Ok(());
+        }
+        CliCommand::Run => {}
     }
     install_panic_hook();
 
     // Определяем, где запущены: в TTY или в графической сессии
-    let in_tty = std::env::var("WAYLAND_DISPLAY").is_err() && std::env::var("DISPLAY").is_err();
+    let in_tty = std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty())
+        && std::env::var_os("DISPLAY").is_none_or(|v| v.is_empty());
 
     let event_loop: EventLoop<AppState> = EventLoop::try_new()?;
     let loop_handle = event_loop.handle();
@@ -55,8 +142,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let display_handle = display.handle();
 
     let mut state = AppState::new(display_handle.clone(), loop_handle.clone());
-
-    let _ipc = crate::ipc::start(&state)?;
 
     // Winit-бэкенд инициализируем ДО подмены WAYLAND_DISPLAY: иначе winit
     // подключается как клиент к нашему же (ещё не обслуживаемому) сокету и
@@ -67,7 +152,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(winit::init::<smithay::backend::renderer::gles::GlesRenderer>()?)
     };
 
-    // Запускаем Wayland сокет (для клиентских приложений)
+    // Запускаем Wayland сокет и IPC на одном главном потоке ДО старта потоков/дочерних процессов.
+    let ipc_server = crate::ipc::start(&state)?;
     let listening_socket = ListeningSocketSource::new_auto()?;
     let socket_name = listening_socket
         .socket_name()
@@ -75,74 +161,105 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into_owned();
     println!("=====> Сокет: {}", socket_name);
     unsafe {
+        std::env::set_var("SANDBOXWM_SOCKET", ipc_server.path());
         std::env::set_var("WAYLAND_DISPLAY", &socket_name);
         std::env::set_var("XDG_CURRENT_DESKTOP", "sandboxWM");
+        std::env::set_var("XDG_SESSION_DESKTOP", "sandboxWM");
         std::env::set_var("XDG_SESSION_TYPE", "wayland");
         // Electron/Chromium (Discord, VS Code, ...): без этой подсказки ozone
         // выбирает X11, а X-сервера/XWayland у нас нет →
         // "Missing X server or $DISPLAY". С auto они берут Wayland-сокет.
         std::env::set_var("ELECTRON_OZONE_PLATFORM_HINT", "auto");
+        if let Some(theme) = &state.config.cursor.theme
+            && !theme.trim().is_empty()
+        {
+            std::env::set_var("XCURSOR_THEME", theme.trim());
+        }
+        if let Some(size) = state.config.cursor.size {
+            std::env::set_var("XCURSOR_SIZE", size.to_string());
+        }
+        for (k, v) in &state.config.env {
+            if !k.trim().is_empty() && !k.contains('=') {
+                std::env::set_var(k.trim(), v);
+            }
+        }
     }
+    let _ipc = ipc_server;
 
     if in_tty {
-        // Notify dbus of the Wayland socket for xdg-desktop-portal
-        let _ = std::process::Command::new("dbus-update-activation-environment")
-            .arg("--systemd")
-            .arg("WAYLAND_DISPLAY")
-            .arg("XDG_CURRENT_DESKTOP")
-            .arg("XDG_SESSION_TYPE")
+        if let Ok(child) = std::process::Command::new("dbus-update-activation-environment")
+            .args([
+                "--systemd",
+                "WAYLAND_DISPLAY",
+                "XDG_CURRENT_DESKTOP",
+                "XDG_SESSION_DESKTOP",
+                "XDG_SESSION_TYPE",
+                "SANDBOXWM_SOCKET",
+                "ELECTRON_OZONE_PLATFORM_HINT",
+                "XCURSOR_THEME",
+                "XCURSOR_SIZE",
+            ])
             .spawn()
-            .map(|mut child| child.wait());
+        {
+            state.children.push(child);
+        }
+        if let Ok(child) = std::process::Command::new("systemctl")
+            .args(["--user", "start", "--no-block", "graphical-session.target"])
+            .spawn()
+        {
+            state.children.push(child);
+        }
 
-        // Перезапускаем портальный стек, чтобы он подхватил новое окружение.
-        // Уже работающий xdg-desktop-portal мог быть активирован из другой
-        // сессии (например, Hyprland) со старым XDG_CURRENT_DESKTOP и не
-        // перечитывает окружение сам — из-за этого запрос ScreenCast от OBS
-        // уходил в бэкенд чужого композитора (диалог выбора экрана появлялся
-        // в Hyprland). После рестарта портал увидит
-        // XDG_CURRENT_DESKTOP=sandboxWM, возьмёт sandboxWM-portals.conf и
-        // активирует xdg-desktop-portal-wlr, привязанный уже к нашему сокету.
-        //
-        // ВАЖНО: --no-block обязателен. Без него systemctl ждёт полного
-        // старта сервисов, а xdg-desktop-portal-wlr при старте подключается
-        // к нашему Wayland-сокету, event loop которого здесь ещё не запущен —
-        // блокирующий вызов привёл бы к взаимной блокировке.
-        // Отложенный и упорядоченный рестарт в фоне: сначала ждём пару
-        // секунд, пока DRM-бэкенд поднимет выходы и начнётся диспетчеризация,
-        // затем стартуем wlr-бэкенд и только после него — основной портал.
-        // Основной портал опрашивает бэкенды один раз на старте: если wlr
-        // ещё не на шине, интерфейс ScreenCast не экспортируется вовсе
-        // (симптом: в OBS нет пункта «Захват экрана (PipeWire)»).
-        //
-        // SANDBOXWM_PORTAL_LOG=<файл>: вместо сервиса запускаем wlr-бэкенд сами
-        // с `-l DEBUG` и пишем его лог в этот файл (диагностика захвата в OBS).
-        // SANDBOXWM_PORTAL_BIN=<путь>: запустить этот бинарник wlr-бэкенда
-        // (например, собранный из git) вместо системного.
-        let manual = ["SANDBOXWM_PORTAL_LOG", "SANDBOXWM_PORTAL_BIN"]
-            .iter()
-            .any(|v| std::env::var_os(v).is_some());
-        let restart_wlr = if manual {
-            "systemctl --user stop xdg-desktop-portal-wlr.service; \
-             log=\"${SANDBOXWM_PORTAL_LOG:-/dev/null}\"; \
-             for p in \"$SANDBOXWM_PORTAL_BIN\" /usr/lib/xdg-desktop-portal-wlr /usr/libexec/xdg-desktop-portal-wlr \
-             /usr/lib/xdg-desktop-portal/xdg-desktop-portal-wlr \"$(command -v xdg-desktop-portal-wlr)\"; do \
-             if [ -x \"$p\" ]; then \"$p\" -r -l DEBUG > \"$log\" 2>&1 & break; fi; done"
-        } else {
-            "systemctl --user restart --no-block xdg-desktop-portal-wlr.service"
-        };
-        let _ = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(format!(
-                "sleep 2; {restart_wlr}; sleep 1; systemctl --user restart --no-block xdg-desktop-portal.service"
-            ))
-            .spawn();
+        // Отложенный и упорядоченный рестарт порталов через calloop-таймер,
+        // чтобы не плодить зомби и не блокировать старт цикла.
+        let mut portal_stage = 0u8;
+        let _ = loop_handle.insert_source(
+            Timer::from_duration(Duration::from_secs(2)),
+            move |_, _, state| {
+                let manual = ["SANDBOXWM_PORTAL_LOG", "SANDBOXWM_PORTAL_BIN"]
+                    .iter()
+                    .any(|v| std::env::var_os(v).is_some());
+                match portal_stage {
+                    0 => {
+                        portal_stage = 1;
+                        if manual {
+                            let cmd = "systemctl --user stop xdg-desktop-portal-wlr.service; \
+                                 log=\"${SANDBOXWM_PORTAL_LOG:-/dev/null}\"; \
+                                 for p in \"$SANDBOXWM_PORTAL_BIN\" /usr/lib/xdg-desktop-portal-wlr /usr/libexec/xdg-desktop-portal-wlr \
+                                 /usr/lib/xdg-desktop-portal/xdg-desktop-portal-wlr \"$(command -v xdg-desktop-portal-wlr)\"; do \
+                                 if [ -x \"$p\" ]; then \"$p\" -r -l DEBUG > \"$log\" 2>&1 & break; fi; done";
+                            if let Ok(child) = std::process::Command::new("sh").arg("-c").arg(cmd).spawn() {
+                                state.children.push(child);
+                            }
+                        } else if let Ok(child) = std::process::Command::new("systemctl")
+                            .args(["--user", "restart", "--no-block", "xdg-desktop-portal-wlr.service"])
+                            .spawn()
+                        {
+                            state.children.push(child);
+                        }
+                        TimeoutAction::ToDuration(Duration::from_secs(1))
+                    }
+                    _ => {
+                        if let Ok(child) = std::process::Command::new("systemctl")
+                            .args(["--user", "restart", "--no-block", "xdg-desktop-portal.service"])
+                            .spawn()
+                        {
+                            state.children.push(child);
+                        }
+                        TimeoutAction::Drop
+                    }
+                }
+            },
+        );
     }
 
     loop_handle.insert_source(listening_socket, |client_stream, _, state| {
-        state
+        if let Err(err) = state
             .display_handle
             .insert_client(client_stream, Arc::new(ClientState::default()))
-            .unwrap();
+        {
+            eprintln!("[wayland] insert_client failed: {err}");
+        }
     })?;
     // Цикл просыпается, как только клиенты прислали запросы (сами запросы
     // разбирает dispatch_clients после dispatch). Без этого источника
@@ -240,6 +357,11 @@ fn run_winit(
     // указатель рисует хост); screencopy общий с основным циклом, чтобы
     // ожидающий кадр будил рендер и на неподвижном столе.
     let mut cursor_renderer = crate::cursor::CursorRenderer::new();
+    cursor_renderer.reload(
+        state.config.cursor.theme.as_deref(),
+        state.config.cursor.size,
+    );
+    state.cursor_dirty = false;
     let screencopy = std::rc::Rc::new(std::cell::RefCell::new(
         crate::screencopy::ScreencopyRenderer::new(),
     ));
@@ -266,14 +388,18 @@ fn run_winit(
     // Framebuffer winit-окна — обычный GL с началом координат внизу слева,
     // поэтому как в примерах Smithay выход помечается Flipped180. С Normal
     // вложенный режим рисовал всё вверх ногами.
+    let init_scale = backend_ref.scale_factor();
     output.change_current_state(
         Some(mode),
         Some(Transform::Flipped180),
-        None,
+        Some(Scale::Fractional(init_scale)),
         Some((0, 0).into()),
     );
     output.set_preferred(mode);
+    state.gamma_control_state.sizes.insert(output.name(), 256);
     state.space.map_output(&output, (0, 0));
+    state.ensure_output_workspaces();
+    state.output_manager_changed();
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
     let output_main = output.clone();
     // Выход есть — можно грузить сессию (пол/камера зависят от размера экрана).
@@ -314,24 +440,24 @@ fn run_winit(
         }
     }
     let dmabuf_state = &mut state.dmabuf_state;
-    match render_node {
+    let feedback = match render_node {
         Ok(Some(node)) => {
-            let feedback =
-                smithay::wayland::dmabuf::DmabufFeedbackBuilder::new(node.dev_id(), dmabuf_formats)
-                    .build()
-                    .expect("failed to build dmabuf feedback");
-            let global = dmabuf_state
-                .create_global_with_default_feedback::<AppState>(&state.display_handle, &feedback);
-            state.dmabuf_global = Some(global);
+            smithay::wayland::dmabuf::DmabufFeedbackBuilder::new(node.dev_id(), dmabuf_formats.clone())
+                .build()
+                .ok()
         }
-        _ => {
-            // No render node (e.g. running on a non-Mesa stack): fall back to
-            // the simpler v3 global that advertises only the format list.
-            eprintln!("[Winit] render node not found, dmabuf using v3 fallback");
-            let global =
-                dmabuf_state.create_global::<AppState>(&state.display_handle, dmabuf_formats);
-            state.dmabuf_global = Some(global);
-        }
+        _ => None,
+    };
+    if let Some(feedback) = feedback {
+        let global = dmabuf_state
+            .create_global_with_default_feedback::<AppState>(&state.display_handle, &feedback);
+        state.dmabuf_global = Some(global);
+    } else {
+        // No render node or feedback build failed: fall back to v3 global.
+        eprintln!("[Winit] dmabuf using v3 fallback");
+        let global =
+            dmabuf_state.create_global::<AppState>(&state.display_handle, dmabuf_formats);
+        state.dmabuf_global = Some(global);
     }
 
     drop(backend_guard);
@@ -339,14 +465,26 @@ fn run_winit(
     loop_handle.insert_source(winit_loop, move |event, _, state| {
         let mut backend = backend_loop.borrow_mut();
         match event {
-            WinitEvent::Resized { size, .. } => {
+            WinitEvent::Resized {
+                size,
+                scale_factor,
+            } => {
                 let new_mode = Mode {
                     size,
                     refresh: 60_000,
                 };
-                output.change_current_state(Some(new_mode), None, None, None);
+                output.change_current_state(
+                    Some(new_mode),
+                    None,
+                    Some(Scale::Fractional(scale_factor)),
+                    None,
+                );
                 // Панели (layer-shell) растягиваются под новый размер.
                 state.arrange_layers();
+                state.refresh_fullscreen();
+                state.output_manager_changed();
+                state.pointer_location = state.constrain_pointer(state.pointer_location);
+                state.queue_pointer_refresh();
                 // Defer layout to the Redraw handler — during drag-resize
                 // of the winit window, Resized fires at the mouse event rate
                 // (100-1000 Hz). layout_dirty batches them to ~60 Hz.
@@ -394,20 +532,36 @@ fn run_winit(
                 }
 
                 if state.needs_render {
+                    if std::mem::take(&mut state.cursor_dirty) {
+                        cursor_renderer.reload(
+                            state.config.cursor.theme.as_deref(),
+                            state.config.cursor.size,
+                        );
+                    }
                     let age = backend.buffer_age().unwrap_or(0);
                     let clear = state.background_color();
+                    let scale = output.current_scale().fractional_scale();
                     // Элементы собираем до bind(): снимки мягких окон и захват
                     // экрана рендерят в свои offscreen-текстуры.
                     let renderer = backend.renderer();
-                    let mut elements = crate::render::frame_elements(renderer, state, &output);
+                    let scene = crate::render::frame_elements(renderer, state, &output);
+                    let mut elements: Vec<crate::render::OutputElement> = scene
+                        .into_iter()
+                        .map(|e| crate::render::OutputElement::new(e, scale, (0, 0).into()))
+                        .collect();
                     let cursor = cursor_renderer.elements(
                         renderer,
                         &mut state.cursor_status,
                         state.pointer_location,
-                        1.0,
+                        scale,
                     );
                     let cursor_count = cursor.len();
-                    elements.splice(0..0, cursor);
+                    elements.splice(
+                        0..0,
+                        cursor
+                            .into_iter()
+                            .map(|e| crate::render::OutputElement::new_cursor(e, scale)),
+                    );
                     screencopy_loop.borrow_mut().fulfill_pending(
                         renderer,
                         &state.screencopy_state,
@@ -416,7 +570,7 @@ fn run_winit(
                         cursor_count,
                         clear,
                     );
-                    let render_res = backend.bind().ok().map(|(renderer, mut fb)| {
+                    let render_res = backend.bind().map(|(renderer, mut fb)| {
                         damage_tracker.render_output(
                             renderer,
                             &mut fb,
@@ -426,15 +580,28 @@ fn run_winit(
                         )
                     });
 
-                    if let Some(res) = render_res {
-                        match res {
-                            Ok(result) => {
-                                let _ = backend.submit(result.damage.as_deref().map(|v| &**v));
-                            }
-                            Err(err) => {
-                                eprintln!("[Winit] Ошибка рендера: {err:?}");
-                                let _ = backend.submit(None);
-                            }
+                    let mut rendered_ok = false;
+                    match render_res {
+                        Ok(Ok(result)) => {
+                            let mut feedback =
+                                state.take_presentation_feedback(&output, &result.states);
+                            let _ = backend.submit(result.damage.as_deref().map(|v| &**v));
+                            feedback.presented(
+                                state.clock.now(),
+                                smithay::wayland::presentation::Refresh::fixed(
+                                    std::time::Duration::from_nanos(16_666_667),
+                                ),
+                                0,
+                                AppState::winit_presentation_feedback_flags(),
+                            );
+                            rendered_ok = true;
+                        }
+                        Ok(Err(err)) => {
+                            eprintln!("[Winit] Ошибка рендера: {err:?}");
+                            let _ = backend.submit(None);
+                        }
+                        Err(err) => {
+                            eprintln!("[Winit] Ошибка bind: {err:?}");
                         }
                     }
 
@@ -443,7 +610,12 @@ fn run_winit(
                     let now = state.clock.now();
                     crate::render::send_frames(state, &output, now);
                     crate::cursor::send_frames(&state.cursor_status, &output, now);
-                    state.needs_render = false;
+                    if rendered_ok {
+                        state.needs_render = false;
+                    } else {
+                        // Avoid busy-spinning on persistent bind/render errors.
+                        state.needs_render = false;
+                    }
                 }
 
                 // Only request the next frame when there is something to

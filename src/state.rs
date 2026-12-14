@@ -27,6 +27,12 @@ use smithay::{
     },
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloatingDragMode {
+    Move,
+    Resize { left: bool, top: bool },
+}
+
 #[derive(Default)]
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
@@ -92,6 +98,9 @@ pub struct AppState {
     pub ext_data_control_state: smithay::wayland::selection::ext_data_control::DataControlState,
     pub primary_selection_state: PrimarySelectionState,
     pub wlr_output_manager_state: crate::output_manager::OutputManagerState,
+    pub foreign_toplevel_state: crate::foreign_toplevel::ForeignToplevelState,
+    pub output_power_state: crate::output_power::OutputPowerState,
+    pub gamma_control_state: crate::gamma_control::GammaControlState,
     pub fractional_scale_state: smithay::wayland::fractional_scale::FractionalScaleManagerState,
     pub viewporter_state: smithay::wayland::viewporter::ViewporterState,
     /// wlr-layer-shell: панели (waybar), фоны, лаунчеры, уведомления.
@@ -102,6 +111,21 @@ pub struct AppState {
     pub pointer_constraints_global: Option<GlobalId>,
     /// ext-workspace-v1: рабочие столы для панелей.
     pub ext_workspace_state: crate::ext_workspace::ExtWorkspaceState,
+    pub xdg_activation_state: smithay::wayland::xdg_activation::XdgActivationState,
+    pub xdg_foreign_state: smithay::wayland::xdg_foreign::XdgForeignState,
+    pub xdg_dialog_state: smithay::wayland::shell::xdg::dialog::XdgDialogState,
+    pub cursor_shape_state: smithay::wayland::cursor_shape::CursorShapeManagerState,
+    pub single_pixel_buffer_state: smithay::wayland::single_pixel_buffer::SinglePixelBufferState,
+    pub alpha_modifier_state: smithay::wayland::alpha_modifier::AlphaModifierState,
+    pub pointer_gestures_state: smithay::wayland::pointer_gestures::PointerGesturesState,
+    pub presentation_state: smithay::wayland::presentation::PresentationState,
+    pub text_input_state: smithay::wayland::text_input::TextInputManagerState,
+    pub input_method_state: smithay::wayland::input_method::InputMethodManagerState,
+    pub keyboard_shortcuts_inhibit_state: smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState,
+    pub xwayland_keyboard_grab_state: smithay::wayland::xwayland_keyboard_grab::XWaylandKeyboardGrabState,
+    pub foreign_toplevel_list_state: smithay::wayland::foreign_toplevel_list::ForeignToplevelListState,
+    pub foreign_toplevel_list_handles: std::collections::HashMap<Window, smithay::wayland::foreign_toplevel_list::ForeignToplevelHandle>,
+    pub input_method_popups: Vec<smithay::wayland::input_method::PopupSurface>,
     /// linux-drm-syncobj-v1 (явная синхронизация, см. `handlers::sync`).
     /// Включает бэкенд, когда знает DRM-устройство.
     pub syncobj_state: Option<DrmSyncobjState>,
@@ -112,7 +136,13 @@ pub struct AppState {
     /// Новое X11-окно попадает в X-стек Smithay только после MapNotify —
     /// порядок нужно повторить на его первом коммите.
     pub x11_stacking_dirty: bool,
+    /// Последний синхронизированный X11-стек (ID окон сверху вниз), чтобы
+    /// избегать лишних `grab_server()` / `ConfigureWindow` и циклов restack.
+    pub last_x11_stacking: Vec<u32>,
+    /// Ограничитель частоты X11 restack (защита от event-шторма).
+    pub x11_restack_budget: (std::time::Instant, u32),
     pub xdisplay: Option<u32>,
+    pub xwayland_client: Option<smithay::reexports::wayland_server::Client>,
     pub xwayland_retry: Option<std::time::Instant>,
     pub xwayland_source: Option<smithay::reexports::calloop::RegistrationToken>,
     pub intercepted_keys: std::collections::HashSet<u32>,
@@ -129,12 +159,16 @@ pub struct AppState {
     pub tile_tree: Option<crate::tiling::TileNode>,
     pub floating_windows: std::collections::HashMap<Window, Rectangle<i32, Logical>>,
     pub floating_checked: std::collections::HashSet<Window>,
-    pub floating_drag: Option<(Window, smithay::utils::Point<f64, Logical>, Rectangle<i32, Logical>, bool)>,
+    pub floating_drag: Option<(Window, smithay::utils::Point<f64, Logical>, Rectangle<i32, Logical>, FloatingDragMode)>,
+    pub maximized_windows: std::collections::HashMap<Window, Rectangle<i32, Logical>>,
 
     // ── Рабочие столы (см. workspace.rs) ────────────────────────────────
     /// Данные неактивных столов; слот активного пуст — его данные в полях ниже.
     pub workspaces: Vec<crate::workspace::Workspace>,
     pub active_workspace: usize,
+    pub active_workspaces: std::collections::HashMap<String, usize>,
+    pub focused_output: Option<String>,
+    pub window_workspace: std::collections::HashMap<Window, usize>,
     /// Полноэкранное окно активного стола (см. fullscreen.rs).
     pub fullscreen: Option<crate::workspace::Fullscreen>,
 
@@ -187,6 +221,7 @@ pub struct AppState {
     /// Фокус указателя пересчитать после обработки клиентов (под курсором
     /// появилось или пропало окно) — см. `queue_pointer_refresh`.
     pub pointer_refresh_pending: bool,
+    pub pending_x11_focus: Option<smithay::xwayland::X11Surface>,
     pub render_cache: crate::render::RenderCache,
 
     // ── Сессия (концепт §3) ─────────────────────────────────────────────
@@ -220,6 +255,7 @@ pub struct AppState {
 
     // Cursor
     pub cursor_status: CursorImageStatus,
+    pub cursor_dirty: bool,
     pub pointer_location: smithay::utils::Point<f64, smithay::utils::Logical>,
     /// Абсолютная позиция указателя хоста/планшета: из её изменений
     /// считается относительное движение (под захватом наш курсор стоит).
@@ -238,8 +274,8 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(display_handle: DisplayHandle, loop_handle: LoopHandle<'static, AppState>) -> Self {
-        let native =
-            std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("DISPLAY").is_none();
+        let native = std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty())
+            && std::env::var_os("DISPLAY").is_none_or(|v| v.is_empty());
         Self::new_for_backend(display_handle, loop_handle, native)
     }
 
@@ -276,7 +312,7 @@ impl AppState {
                 .expect("default XKB keymap");
         }
         let _ = seat.add_pointer();
-        let _ = seat.add_touch();
+        // Touch capability is added dynamically when a touch device is present.
 
         let dmabuf_state = smithay::wayland::dmabuf::DmabufState::new();
         let screencopy_state = crate::screencopy::ScreencopyState::new::<Self>(&display_handle);
@@ -296,6 +332,12 @@ impl AppState {
             );
         let wlr_output_manager_state =
             crate::output_manager::OutputManagerState::new::<Self>(&display_handle);
+        let foreign_toplevel_state =
+            crate::foreign_toplevel::ForeignToplevelState::new::<Self>(&display_handle);
+        let output_power_state =
+            crate::output_power::OutputPowerState::new::<Self>(&display_handle);
+        let gamma_control_state =
+            crate::gamma_control::GammaControlState::new::<Self>(&display_handle);
         let xwayland_shell_state =
             smithay::wayland::xwayland_shell::XWaylandShellState::new::<Self>(&display_handle);
         // wp_viewporter: клиенты (видео, браузеры) сами кадрируют/масштабируют
@@ -322,6 +364,46 @@ impl AppState {
             (None, None)
         };
         let ext_workspace_state = crate::ext_workspace::ExtWorkspaceState::new(&display_handle);
+        let clock = Clock::new();
+        let xdg_activation_state =
+            smithay::wayland::xdg_activation::XdgActivationState::new::<Self>(&display_handle);
+        let xdg_foreign_state =
+            smithay::wayland::xdg_foreign::XdgForeignState::new::<Self>(&display_handle);
+        let xdg_dialog_state =
+            smithay::wayland::shell::xdg::dialog::XdgDialogState::new::<Self>(&display_handle);
+        let cursor_shape_state =
+            smithay::wayland::cursor_shape::CursorShapeManagerState::new::<Self>(&display_handle);
+        let single_pixel_buffer_state =
+            smithay::wayland::single_pixel_buffer::SinglePixelBufferState::new::<Self>(
+                &display_handle,
+            );
+        let alpha_modifier_state =
+            smithay::wayland::alpha_modifier::AlphaModifierState::new::<Self>(&display_handle);
+        let pointer_gestures_state =
+            smithay::wayland::pointer_gestures::PointerGesturesState::new::<Self>(&display_handle);
+        let presentation_state =
+            smithay::wayland::presentation::PresentationState::new::<Self>(
+                &display_handle,
+                clock.id() as u32,
+            );
+        let text_input_state =
+            smithay::wayland::text_input::TextInputManagerState::new::<Self>(&display_handle);
+        let input_method_state = smithay::wayland::input_method::InputMethodManagerState::new::<
+            Self,
+            _,
+        >(&display_handle, |_| true);
+        let keyboard_shortcuts_inhibit_state =
+            smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState::new::<Self>(
+                &display_handle,
+            );
+        let xwayland_keyboard_grab_state =
+            smithay::wayland::xwayland_keyboard_grab::XWaylandKeyboardGrabState::new::<Self>(
+                &display_handle,
+            );
+        let foreign_toplevel_list_state =
+            smithay::wayland::foreign_toplevel_list::ForeignToplevelListState::new::<Self>(
+                &display_handle,
+            );
         let workspaces = (0..config.workspaces.count)
             .map(|_| crate::workspace::Workspace::default())
             .collect();
@@ -329,7 +411,7 @@ impl AppState {
         Self {
             display_handle,
             loop_handle,
-            clock: Clock::new(),
+            clock,
             config,
             config_fingerprint: crate::config::Config::fingerprint(),
             config_checked: std::time::Instant::now(),
@@ -354,17 +436,38 @@ impl AppState {
             popup_manager: PopupManager::default(),
             output_manager_state,
             wlr_output_manager_state,
+            foreign_toplevel_state,
+            output_power_state,
+            gamma_control_state,
             fractional_scale_state,
             viewporter_state,
             layer_shell_state,
             relative_pointer_state,
             pointer_constraints_global,
             ext_workspace_state,
+            xdg_activation_state,
+            xdg_foreign_state,
+            xdg_dialog_state,
+            cursor_shape_state,
+            single_pixel_buffer_state,
+            alpha_modifier_state,
+            pointer_gestures_state,
+            presentation_state,
+            text_input_state,
+            input_method_state,
+            keyboard_shortcuts_inhibit_state,
+            xwayland_keyboard_grab_state,
+            foreign_toplevel_list_state,
+            foreign_toplevel_list_handles: Default::default(),
+            input_method_popups: Vec::new(),
             syncobj_state: None,
             xwayland_shell_state,
             xwm: None,
             x11_stacking_dirty: false,
+            last_x11_stacking: Vec::new(),
+            x11_restack_budget: (std::time::Instant::now(), 0),
             xdisplay: None,
+            xwayland_client: None,
             xwayland_retry: None,
             xwayland_source: None,
             intercepted_keys: Default::default(),
@@ -385,8 +488,12 @@ impl AppState {
             floating_windows: Default::default(),
             floating_checked: Default::default(),
             floating_drag: None,
+            maximized_windows: Default::default(),
             workspaces,
             active_workspace: 0,
+            active_workspaces: Default::default(),
+            focused_output: None,
+            window_workspace: Default::default(),
             fullscreen: None,
             layout_mode: LayoutMode::default(),
             physics: None,
@@ -411,6 +518,7 @@ impl AppState {
             pending_constraints: Vec::new(),
             pointer_focus: None,
             pointer_refresh_pending: false,
+            pending_x11_focus: None,
             soft: Default::default(),
             soft_grab: None,
             snapshots: Default::default(),
@@ -431,6 +539,7 @@ impl AppState {
             session: None,
             session_paused: false,
             cursor_status: CursorImageStatus::default_named(),
+            cursor_dirty: true,
             pointer_location: (0.0, 0.0).into(),
             host_pointer_location: None,
             needs_render: true,
@@ -445,6 +554,8 @@ impl AppState {
         self.resize_window = None;
         self.resize_start_ptr = None;
         self.resize_edges = None;
+        self.cursor_status = CursorImageStatus::default_named();
+        self.queue_pointer_refresh();
         self.recalculate_layout();
         self.needs_render = true;
     }
@@ -456,31 +567,52 @@ impl AppState {
     pub fn remove_window_common(&mut self, window: &Window) {
         self.floating_windows.remove(window);
         self.floating_checked.remove(window);
+        self.maximized_windows.remove(window);
+        self.restore_tried.remove(window);
+        if self
+            .pending_x11_focus
+            .as_ref()
+            .is_some_and(|x| window.x11_surface() == Some(x))
+        {
+            self.pending_x11_focus = None;
+        }
         if self.floating_drag.as_ref().is_some_and(|d| &d.0 == window) {
             self.floating_drag = None;
         }
-        // Окно со скрытого рабочего стола: убираем из его данных.
-        if self.remove_hidden_window(window) {
+        let win_ws = self.window_workspace.remove(window);
+        if let Some(idx) = win_ws
+            && !self.is_workspace_visible(idx)
+        {
+            let _ = self.remove_hidden_workspace_window(idx, window);
+            self.sync_toplevel_protocols();
             return;
         }
+        if win_ws.is_none() && self.remove_hidden_window(window) {
+            self.sync_toplevel_protocols();
+            return;
+        }
+        let ws_idx = win_ws.unwrap_or(self.active_workspace);
         let was_focused = self.get_focused_window().as_ref() == Some(window);
-        if self.is_fullscreen(window) {
-            self.fullscreen = None;
-        }
-        self.space.unmap_elem(window);
-        self.pending_configures.remove(window);
-        self.physics_remove_window(window);
-        if self.resize_window.as_ref() == Some(window) {
-            self.resize_window = None;
-            self.resize_start_ptr = None;
-            self.resize_edges = None;
-        }
-        if let Some(tree) = self.tile_tree.take() {
-            self.tile_tree = tree.remove(window);
-        }
-        if self.layout_mode == LayoutMode::Tiling {
+        self.with_workspace(ws_idx, |s| {
+            if s.is_fullscreen(window) {
+                s.fullscreen = None;
+            }
+            s.space.unmap_elem(window);
+            s.pending_configures.remove(window);
+            s.physics_remove_window(window);
+            if s.resize_window.as_ref() == Some(window) {
+                s.resize_window = None;
+                s.resize_start_ptr = None;
+                s.resize_edges = None;
+            }
+            if let Some(tree) = s.tile_tree.take() {
+                s.tile_tree = tree.remove(window);
+            }
+        });
+        if self.with_workspace(ws_idx, |s| s.layout_mode == LayoutMode::Tiling) {
             self.recalculate_layout();
         }
+        self.sync_x11_stacking();
 
         // Фокус у панели/лаунчера не отнимаем.
         let layer_focused = self
@@ -490,18 +622,30 @@ impl AppState {
             .and_then(|f| f.surface())
             .is_some_and(|f| self.any_window_for_surface(&f).is_none());
         if was_focused || (self.get_focused_window().is_none() && !layer_focused) {
-            let next_win = self.fullscreen_window().or_else(|| {
-                self.space
-                    .elements()
-                    .rev()
-                    .find(|w| !w.x11_surface().map_or(false, |x| x.is_override_redirect()))
-                    .cloned()
+            let next_win = self.with_workspace(ws_idx, |s| {
+                s.fullscreen_window().or_else(|| {
+                    s.space
+                        .elements()
+                        .rev()
+                        .find(|w| {
+                            !w.x11_surface().is_some_and(|x| x.is_override_redirect())
+                                && s.window_workspace.get(*w).copied().unwrap_or(s.active_workspace)
+                                    == ws_idx
+                        })
+                        .cloned()
+                })
             });
             if let Some(win) = next_win {
                 self.focus_window(&win);
+            } else if was_focused && !self.locked {
+                let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                if let Some(kbd) = self.seat.get_keyboard() {
+                    kbd.set_focus(self, None, serial);
+                }
             }
         }
         // Под курсором теперь другое окно.
+        self.sync_toplevel_protocols();
         self.queue_pointer_refresh();
         self.needs_render = true;
     }

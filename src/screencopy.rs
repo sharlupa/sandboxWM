@@ -238,9 +238,9 @@ impl ScreencopyState {
             Ok(Ok(_)) => Ok(CaptureBuffer::Shm(buffer)),
             Ok(Err(reason)) => Err(reason.to_string()),
             Err(_) => match smithay::wayland::dmabuf::get_dmabuf(&buffer) {
-                Ok(_) if self.dmabuf_format.is_none() => Err("dmabuf не объявлялся".into()),
-                Ok(dmabuf) => check_dmabuf(dmabuf, size).map(CaptureBuffer::Dmabuf),
-                Err(_) => Err("буфер не wl_shm и не dmabuf".into()),
+                Ok(_) if self.dmabuf_format.is_none() => Err("dmabuf was not advertised".into()),
+                Ok(dmabuf) => check_dmabuf(dmabuf, size, self.dmabuf_format).map(CaptureBuffer::Dmabuf),
+                Err(_) => Err("buffer is neither wl_shm nor dmabuf".into()),
             },
         };
         match checked {
@@ -259,8 +259,11 @@ impl ScreencopyState {
                 pending.with_damage = with_damage;
             }
             Err(reason) => {
-                eprintln!("[screencopy] буфер клиента отклонён: {reason}");
-                frames.remove(index).frame.failed();
+                eprintln!("[screencopy] invalid client buffer: {reason}");
+                let pending = frames.remove(index);
+                pending
+                    .frame
+                    .post_error(zwlr_screencopy_frame_v1::Error::InvalidBuffer, reason);
             }
         }
     }
@@ -439,6 +442,7 @@ pub struct ScreencopyRenderer {
     texture: Option<GlesTexture>,
     /// Трекеры изменений сцены для copy_with_damage: [без курсора, с курсором].
     trackers: [Option<OutputDamageTracker>; 2],
+    tracker_cfg: [Option<(Size<i32, Physical>, f64)>; 2],
     /// Damage (в пикселях выхода), накопленный с последнего кадра менеджера.
     /// Записи нет — менеджер ещё не получал кадров: первый отдаём сразу целиком.
     damage: HashMap<DamageKey, Vec<Rectangle<i32, Physical>>>,
@@ -456,6 +460,7 @@ impl ScreencopyRenderer {
         Self {
             texture: None,
             trackers: [None, None],
+            tracker_cfg: [None, None],
             damage: HashMap::new(),
             clock: Clock::new(),
         }
@@ -605,6 +610,11 @@ impl ScreencopyRenderer {
         scenes: &[&[E]; 2],
         frames: &[PendingFrame],
     ) {
+        let Some(mode) = output.current_mode() else {
+            return;
+        };
+        let size = output.current_transform().transform_size(mode.size);
+        let scale = output.current_scale().fractional_scale();
         for (variant, scene) in scenes.iter().enumerate() {
             let with_cursor = variant == 1;
             let needed = self.damage.keys().any(|(_, c)| *c == with_cursor)
@@ -614,8 +624,12 @@ impl ScreencopyRenderer {
             if !needed {
                 continue;
             }
-            let tracker = self.trackers[variant]
-                .get_or_insert_with(|| OutputDamageTracker::from_output(output));
+            if self.tracker_cfg[variant] != Some((size, scale)) {
+                self.trackers[variant] =
+                    Some(OutputDamageTracker::new(size, scale, Transform::Normal));
+                self.tracker_cfg[variant] = Some((size, scale));
+            }
+            let tracker = self.trackers[variant].as_mut().expect("tracker initialized");
             let Ok((Some(rects), _)) = tracker.damage_output(1, scene) else {
                 continue;
             };
@@ -663,6 +677,9 @@ impl ScreencopyRenderer {
             OutputDamageTracker::new(size, scale, Transform::Normal)
                 .render_output(renderer, &mut target, 0, scene, clear_color)
                 .map_err(|e| format!("render: {e:?}"))?;
+            let _ = renderer.with_context(|gl| unsafe {
+                gl.Flush();
+            });
             Ok(read(renderer, &target))
         })();
         self.texture = Some(texture);
@@ -819,15 +836,21 @@ impl PixelLayout {
     }
 }
 
-/// Проверяет, что dmabuf клиента подходит под кадр размером `size`.
-fn check_dmabuf(dmabuf: &Dmabuf, size: Size<i32, Physical>) -> Result<Dmabuf, String> {
+/// Проверяет, что dmabuf клиента подходит под кадр размером `size` и объявленный формат.
+fn check_dmabuf(
+    dmabuf: &Dmabuf,
+    size: Size<i32, Physical>,
+    confirmed_format: Option<Fourcc>,
+) -> Result<Dmabuf, String> {
     let dmabuf_size = dmabuf.size();
     if (dmabuf_size.w, dmabuf_size.h) != (size.w, size.h) {
-        return Err("размер dmabuf не совпадает с объявленным".into());
+        return Err("dmabuf size mismatch".into());
     }
-    if !DMABUF_FORMATS.contains(&dmabuf.format().code) {
+    if confirmed_format.is_some_and(|fmt| dmabuf.format().code != fmt)
+        || !DMABUF_FORMATS.contains(&dmabuf.format().code)
+    {
         return Err(format!(
-            "неподдерживаемый формат dmabuf {:?}",
+            "unsupported or unadvertised dmabuf format {:?}",
             dmabuf.format().code
         ));
     }
@@ -1338,5 +1361,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sc.texture.as_ref().map(|t| t.size()), Some((32, 32).into()));
+    }
+
+    #[test]
+    fn flipped180_output_damage_uses_top_down_coords() {
+        use smithay::backend::renderer::element::Kind;
+        use smithay::backend::renderer::element::solid::{
+            SolidColorBuffer, SolidColorRenderElement,
+        };
+
+        let Some(_renderer) = headless_renderer() else {
+            return;
+        };
+        let top_buf = SolidColorBuffer::new((64, 8), [1.0, 0.0, 0.0, 1.0]);
+        let top_bar = CustomRenderElements::Solid(SolidColorRenderElement::from_buffer(
+            &top_buf,
+            (0, 0),
+            1.0,
+            1.0,
+            Kind::Unspecified,
+        ));
+        let mut tracker = OutputDamageTracker::new((64, 48), 1.0, Transform::Normal);
+        let (damage, _) = tracker.damage_output(1, &[top_bar]).unwrap();
+        let damage = damage.unwrap();
+        assert!(!damage.is_empty());
+        // With Transform::Normal tracking, top bar stays in top 8 rows (not flipped to bottom).
+        assert!(damage.iter().any(|r| r.loc.y == 0));
     }
 }

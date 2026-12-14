@@ -42,12 +42,14 @@ where
         return Ok(());
     }
     let m = *frame.projection();
-    let (viewport, old_scissor) = frame.with_context(|gl| unsafe {
+    let (viewport, prev_scissor_test, old_scissor) = frame.with_context(|gl| unsafe {
         let mut v = [0i32; 4];
         let mut s = [0i32; 4];
+        let enabled = gl.IsEnabled(ffi::SCISSOR_TEST) != ffi::FALSE;
         gl.GetIntegerv(ffi::VIEWPORT, v.as_mut_ptr());
         gl.GetIntegerv(ffi::SCISSOR_BOX, s.as_mut_ptr());
-        (v, s)
+        gl.Enable(ffi::SCISSOR_TEST);
+        (v, enabled, s)
     })?;
     let to_fb = |x: f32, y: f32| -> (f32, f32) {
         // Проекция smithay — column-major mat3: физические px → NDC.
@@ -86,10 +88,16 @@ where
             .fold(f32::NEG_INFINITY, f32::max)
             .ceil() as i32;
         // Не выходим за scissor, который выставил сам smithay.
-        let sx0 = min_x.max(old_scissor[0]);
-        let sy0 = min_y.max(old_scissor[1]);
-        let sx1 = max_x.min(old_scissor[0] + old_scissor[2]);
-        let sy1 = max_y.min(old_scissor[1] + old_scissor[3]);
+        let (sx0, sy0, sx1, sy1) = if prev_scissor_test {
+            (
+                min_x.max(old_scissor[0]),
+                min_y.max(old_scissor[1]),
+                max_x.min(old_scissor[0] + old_scissor[2]),
+                max_y.min(old_scissor[1] + old_scissor[3]),
+            )
+        } else {
+            (min_x, min_y, max_x, max_y)
+        };
         if sx1 <= sx0 || sy1 <= sy0 {
             continue;
         }
@@ -105,7 +113,10 @@ where
             old_scissor[1],
             old_scissor[2],
             old_scissor[3],
-        )
+        );
+        if !prev_scissor_test {
+            gl.Disable(ffi::SCISSOR_TEST);
+        }
     })?;
     result
 }
@@ -119,6 +130,12 @@ pub struct OverlayGeometry {
     verts: Vec<f32>,
     min: [f32; 2],
     max: [f32; 2],
+}
+
+impl OverlayGeometry {
+    pub fn verts(&self) -> &[f32] {
+        &self.verts
+    }
 }
 
 impl OverlayGeometry {
@@ -145,7 +162,7 @@ impl OverlayGeometry {
         self.max = [self.max[0].max(p[0]), self.max[1].max(p[1])];
     }
 
-    fn triangle(&mut self, a: [f32; 2], b: [f32; 2], c: [f32; 2], color: [f32; 4]) {
+    pub fn triangle(&mut self, a: [f32; 2], b: [f32; 2], c: [f32; 2], color: [f32; 4]) {
         if [a, b, c]
             .iter()
             .any(|p| !(p[0].is_finite() && p[1].is_finite()))
@@ -229,25 +246,61 @@ impl OverlayGeometry {
         self.polyline(&pts, width, color);
     }
 
-    /// Замкнутый контур (обводка окна). Каждая сторона продлена на
-    /// полтолщины, чтобы углы не «щербились» при тонкой линии.
+    /// Замкнутый контур (обводка окна) без перекрытия углов (mitered ring).
     pub fn outline(&mut self, pts: &[[f32; 2]], width: f32, color: [f32; 4]) {
         let n = pts.len();
-        if n < 2 {
+        if n < 2 || width <= 0.0 {
+            return;
+        }
+        if n == 2 {
+            self.segment(pts[0], pts[1], width, color);
             return;
         }
         let h = width * 0.5;
-        for i in 0..n {
-            let a = pts[i];
-            let b = pts[(i + 1) % n];
+        let norm_edge = |a: [f32; 2], b: [f32; 2]| -> Option<[f32; 2]> {
             let dx = b[0] - a[0];
             let dy = b[1] - a[1];
             let len = (dx * dx + dy * dy).sqrt();
-            if len < 1e-3 {
-                continue;
-            }
-            let (ux, uy) = (dx / len * h, dy / len * h);
-            self.segment([a[0] - ux, a[1] - uy], [b[0] + ux, b[1] + uy], width, color);
+            (len >= 1e-3).then_some([-dy / len, dx / len])
+        };
+        let mut outer = Vec::with_capacity(n);
+        let mut inner = Vec::with_capacity(n);
+        for i in 0..n {
+            let prev = pts[(i + n - 1) % n];
+            let curr = pts[i];
+            let next = pts[(i + 1) % n];
+            let n0 = norm_edge(prev, curr);
+            let n1 = norm_edge(curr, next);
+            let (mx, my, mlen) = match (n0, n1) {
+                (Some(a), Some(b)) => {
+                    let sx = a[0] + b[0];
+                    let sy = a[1] + b[1];
+                    let slen = (sx * sx + sy * sy).sqrt();
+                    if slen < 1e-4 {
+                        (b[0], b[1], h)
+                    } else {
+                        let mx = sx / slen;
+                        let my = sy / slen;
+                        let dot = mx * b[0] + my * b[1];
+                        let ml = if dot.abs() > 0.25 {
+                            (h / dot).clamp(-3.0 * h, 3.0 * h)
+                        } else {
+                            h
+                        };
+                        (mx, my, ml)
+                    }
+                }
+                (Some(a), None) => (a[0], a[1], h),
+                (None, Some(b)) => (b[0], b[1], h),
+                (None, None) => (0.0, 0.0, 0.0),
+            };
+            outer.push([curr[0] + mx * mlen, curr[1] + my * mlen]);
+            inner.push([curr[0] - mx * mlen, curr[1] - my * mlen]);
+        }
+        for i in 0..n {
+            let j = (i + 1) % n;
+            self.triangle(outer[i], outer[j], inner[j], color);
+            self.triangle(outer[i], inner[j], inner[i], color);
         }
     }
 
@@ -450,6 +503,179 @@ unsafe fn link_program(gl: &ffi::Gles2) -> Option<OverlayProgram> {
     }
 }
 
+pub fn draw_colored_tris(
+    frame: &mut GlesFrame<'_, '_>,
+    dst: Rectangle<i32, Physical>,
+    damage: &[Rectangle<i32, Physical>],
+    verts: &[f32],
+) -> Result<(), GlesError> {
+    if verts.is_empty() {
+        return Ok(());
+    }
+    let key = frame.egl_context().get_context_handle() as usize;
+    let matrix = *frame.projection();
+    scissored(frame, dst, damage, |frame| {
+        frame.with_context(|gl| {
+            PROGRAMS.with(|programs| {
+                let mut programs = programs.borrow_mut();
+                let program = programs
+                    .entry(key)
+                    .or_insert_with(|| unsafe { link_program(gl) });
+                let Some(p) = program.as_ref() else {
+                    return;
+                };
+                if p.a_pos < 0 || p.a_color < 0 {
+                    return;
+                }
+                let stride = (6 * std::mem::size_of::<f32>()) as ffi::types::GLsizei;
+                unsafe {
+                    let get_int = |pname: ffi::types::GLenum| {
+                        let mut v: ffi::types::GLint = 0;
+                        gl.GetIntegerv(pname, &mut v);
+                        v
+                    };
+                    let prev_program = get_int(ffi::CURRENT_PROGRAM);
+                    let prev_array_buffer = get_int(ffi::ARRAY_BUFFER_BINDING);
+                    let prev_blend = gl.IsEnabled(ffi::BLEND);
+                    let prev_blend_func = [
+                        get_int(ffi::BLEND_SRC_RGB),
+                        get_int(ffi::BLEND_DST_RGB),
+                        get_int(ffi::BLEND_SRC_ALPHA),
+                        get_int(ffi::BLEND_DST_ALPHA),
+                    ];
+                    let prev_blend_eq = [
+                        get_int(ffi::BLEND_EQUATION_RGB),
+                        get_int(ffi::BLEND_EQUATION_ALPHA),
+                    ];
+                    let prev_cull = gl.IsEnabled(ffi::CULL_FACE);
+
+                    let pos_loc = p.a_pos as u32;
+                    let col_loc = p.a_color as u32;
+                    #[derive(Clone, Copy)]
+                    struct Attr {
+                        enabled: ffi::types::GLint,
+                        size: ffi::types::GLint,
+                        kind: ffi::types::GLint,
+                        norm: ffi::types::GLint,
+                        stride: ffi::types::GLint,
+                        buf: ffi::types::GLint,
+                        ptr: *mut std::ffi::c_void,
+                        div: ffi::types::GLint,
+                    }
+                    let has_div = gl.VertexAttribDivisor.is_loaded();
+                    let mut saved = [Attr {
+                        enabled: 0,
+                        size: 4,
+                        kind: ffi::FLOAT as _,
+                        norm: 0,
+                        stride: 0,
+                        buf: 0,
+                        ptr: std::ptr::null_mut(),
+                        div: 0,
+                    }; 2];
+                    for (s, loc) in saved.iter_mut().zip([pos_loc, col_loc]) {
+                        gl.GetVertexAttribiv(loc, ffi::VERTEX_ATTRIB_ARRAY_ENABLED, &mut s.enabled);
+                        gl.GetVertexAttribiv(loc, ffi::VERTEX_ATTRIB_ARRAY_SIZE, &mut s.size);
+                        gl.GetVertexAttribiv(loc, ffi::VERTEX_ATTRIB_ARRAY_TYPE, &mut s.kind);
+                        gl.GetVertexAttribiv(loc, ffi::VERTEX_ATTRIB_ARRAY_NORMALIZED, &mut s.norm);
+                        gl.GetVertexAttribiv(loc, ffi::VERTEX_ATTRIB_ARRAY_STRIDE, &mut s.stride);
+                        gl.GetVertexAttribiv(
+                            loc,
+                            ffi::VERTEX_ATTRIB_ARRAY_BUFFER_BINDING,
+                            &mut s.buf,
+                        );
+                        gl.GetVertexAttribPointerv(
+                            loc,
+                            ffi::VERTEX_ATTRIB_ARRAY_POINTER,
+                            (&raw mut s.ptr).cast_const(),
+                        );
+                        if has_div {
+                            gl.GetVertexAttribiv(
+                                loc,
+                                ffi::VERTEX_ATTRIB_ARRAY_DIVISOR,
+                                &mut s.div,
+                            );
+                        }
+                    }
+
+                    gl.Enable(ffi::BLEND);
+                    gl.BlendEquation(ffi::FUNC_ADD);
+                    gl.BlendFunc(ffi::ONE, ffi::ONE_MINUS_SRC_ALPHA);
+                    gl.Disable(ffi::CULL_FACE);
+
+                    gl.UseProgram(p.program);
+                    gl.UniformMatrix3fv(p.u_matrix, 1, ffi::FALSE, matrix.as_ptr());
+                    gl.BindBuffer(ffi::ARRAY_BUFFER, 0);
+                    gl.EnableVertexAttribArray(pos_loc);
+                    gl.EnableVertexAttribArray(col_loc);
+                    if has_div {
+                        gl.VertexAttribDivisor(pos_loc, 0);
+                        gl.VertexAttribDivisor(col_loc, 0);
+                    }
+                    gl.VertexAttribPointer(
+                        pos_loc,
+                        2,
+                        ffi::FLOAT,
+                        ffi::FALSE,
+                        stride,
+                        verts.as_ptr() as *const _,
+                    );
+                    gl.VertexAttribPointer(
+                        col_loc,
+                        4,
+                        ffi::FLOAT,
+                        ffi::FALSE,
+                        stride,
+                        verts.as_ptr().add(2) as *const _,
+                    );
+                    gl.DrawArrays(ffi::TRIANGLES, 0, (verts.len() / 6) as i32);
+
+                    for (s, loc) in saved.iter().zip([pos_loc, col_loc]) {
+                        gl.BindBuffer(ffi::ARRAY_BUFFER, s.buf as ffi::types::GLuint);
+                        gl.VertexAttribPointer(
+                            loc,
+                            s.size,
+                            s.kind as ffi::types::GLenum,
+                            if s.norm != 0 { ffi::TRUE } else { ffi::FALSE },
+                            s.stride,
+                            s.ptr,
+                        );
+                        if has_div {
+                            gl.VertexAttribDivisor(loc, s.div as ffi::types::GLuint);
+                        }
+                        if s.enabled != 0 {
+                            gl.EnableVertexAttribArray(loc);
+                        } else {
+                            gl.DisableVertexAttribArray(loc);
+                        }
+                    }
+                    gl.BindBuffer(
+                        ffi::ARRAY_BUFFER,
+                        prev_array_buffer as ffi::types::GLuint,
+                    );
+                    gl.UseProgram(prev_program as ffi::types::GLuint);
+                    gl.BlendEquationSeparate(
+                        prev_blend_eq[0] as ffi::types::GLenum,
+                        prev_blend_eq[1] as ffi::types::GLenum,
+                    );
+                    gl.BlendFuncSeparate(
+                        prev_blend_func[0] as ffi::types::GLenum,
+                        prev_blend_func[1] as ffi::types::GLenum,
+                        prev_blend_func[2] as ffi::types::GLenum,
+                        prev_blend_func[3] as ffi::types::GLenum,
+                    );
+                    if prev_blend == ffi::FALSE {
+                        gl.Disable(ffi::BLEND);
+                    }
+                    if prev_cull != ffi::FALSE {
+                        gl.Enable(ffi::CULL_FACE);
+                    }
+                }
+            });
+        })
+    })
+}
+
 impl RenderElement<GlesRenderer> for OverlayElement {
     fn draw(
         &self,
@@ -459,63 +685,7 @@ impl RenderElement<GlesRenderer> for OverlayElement {
         damage: &[Rectangle<i32, Physical>],
         _opaque_regions: &[Rectangle<i32, Physical>],
     ) -> Result<(), GlesError> {
-        if self.verts.is_empty() {
-            return Ok(());
-        }
-        let key = frame.egl_context().get_context_handle() as usize;
-        let matrix = *frame.projection();
-        let verts = &self.verts;
-        scissored(frame, dst, damage, |frame| {
-            frame.with_context(|gl| {
-                PROGRAMS.with(|programs| {
-                    let mut programs = programs.borrow_mut();
-                    let program = programs
-                        .entry(key)
-                        .or_insert_with(|| unsafe { link_program(gl) });
-                    let Some(p) = program.as_ref() else {
-                        return;
-                    };
-                    if p.a_pos < 0 || p.a_color < 0 {
-                        return;
-                    }
-                    let stride = (6 * std::mem::size_of::<f32>()) as ffi::types::GLsizei;
-                    unsafe {
-                        gl.UseProgram(p.program);
-                        gl.UniformMatrix3fv(p.u_matrix, 1, ffi::FALSE, matrix.as_ptr());
-                        gl.BindBuffer(ffi::ARRAY_BUFFER, 0);
-                        gl.EnableVertexAttribArray(p.a_pos as u32);
-                        gl.EnableVertexAttribArray(p.a_color as u32);
-                        // smithay рисует текстуры instanced и оставляет divisor=1
-                        // на своих атрибутах; если наш атрибут попал в тот же
-                        // слот, цвет читался бы один на все вершины.
-                        if gl.VertexAttribDivisor.is_loaded() {
-                            gl.VertexAttribDivisor(p.a_pos as u32, 0);
-                            gl.VertexAttribDivisor(p.a_color as u32, 0);
-                        }
-                        gl.VertexAttribPointer(
-                            p.a_pos as u32,
-                            2,
-                            ffi::FLOAT,
-                            ffi::FALSE,
-                            stride,
-                            verts.as_ptr() as *const _,
-                        );
-                        gl.VertexAttribPointer(
-                            p.a_color as u32,
-                            4,
-                            ffi::FLOAT,
-                            ffi::FALSE,
-                            stride,
-                            verts.as_ptr().add(2) as *const _,
-                        );
-                        gl.DrawArrays(ffi::TRIANGLES, 0, (verts.len() / 6) as i32);
-                        gl.DisableVertexAttribArray(p.a_pos as u32);
-                        gl.DisableVertexAttribArray(p.a_color as u32);
-                        gl.UseProgram(0);
-                    }
-                });
-            })
-        })
+        draw_colored_tris(frame, dst, damage, &self.verts)
     }
 
     fn underlying_storage(&self, _renderer: &mut GlesRenderer) -> Option<UnderlyingStorage<'_>> {

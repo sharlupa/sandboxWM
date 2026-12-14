@@ -1,13 +1,14 @@
-//! Клавиатура: клавиши клиентам и горячие клавиши WM (Super+…).
+//! Keyboard input: forwarding to clients and unified WM/sandbox keybindings.
 
 use smithay::backend::input::{Event, InputBackend, KeyState, KeyboardKeyEvent};
 use smithay::backend::session::Session;
 use smithay::input::keyboard::{FilterResult, keysyms as xkb};
 use smithay::utils::SERIAL_COUNTER;
 
+use crate::config::BindAction;
 use crate::state::{AppState, LayoutMode};
 
-/// Клавиатура — общий путь для winit и libinput.
+/// Shared keyboard path for winit and libinput.
 pub(super) fn handle_keyboard<B: InputBackend>(state: &mut AppState, event: B::KeyboardKeyEvent) {
     let serial = SERIAL_COUNTER.next_serial();
     let time = event.time_msec();
@@ -28,14 +29,13 @@ pub(super) fn handle_keyboard<B: InputBackend>(state: &mut AppState, event: B::K
         time,
         |app_state, modifiers, keysym| {
             let modified = u32::from(keysym.modified_sym());
-            // Латинская клавиша без учёта Shift и раскладки: Super+Shift+3
-            // совпадает с биндом «3», а Super+W работает и в русской раскладке.
             let base = keysym
                 .raw_latin_sym_or_raw_current_sym()
                 .map(u32::from)
                 .unwrap_or(modified);
             let evdev = keysym.raw_code().raw().saturating_sub(8);
             if key_state == KeyState::Released && app_state.intercepted_keys.remove(&evdev) {
+                handle_intercepted_release(app_state, modified, base, evdev);
                 return FilterResult::Intercept(());
             }
             let result = handle_key(app_state, modifiers, modified, base, evdev, key_state);
@@ -47,17 +47,35 @@ pub(super) fn handle_keyboard<B: InputBackend>(state: &mut AppState, event: B::K
     );
 }
 
-/// Номер рабочего стола по физической клавише верхнего ряда:
-/// 1…9 → 0…8, 0 → 9.
-fn workspace_from_evdev(evdev: u32) -> Option<usize> {
-    match evdev {
-        2..=10 => Some((evdev - 2) as usize),
-        11 => Some(9),
-        _ => None,
+fn handle_intercepted_release(app_state: &mut AppState, keysym: u32, base: u32, evdev: u32) {
+    if app_state.layout_mode != LayoutMode::Physics || app_state.spin_dir == 0.0 {
+        return;
+    }
+    let holding_left = app_state.spin_dir < 0.0;
+    let holding_right = app_state.spin_dir > 0.0;
+    let binds = app_state.config.effective_binds();
+    let matched_spin = binds.iter().any(|b| {
+        let dir_match = match b.action {
+            Some(BindAction::SpinLeft) => holding_left,
+            Some(BindAction::SpinRight) => holding_right,
+            _ => false,
+        };
+        if !dir_match {
+            return false;
+        }
+        let Some((_, key)) = crate::config::split_binding(&b.key) else {
+            return false;
+        };
+        let expected = crate::config::parse_keysym_name(key);
+        (expected != 0 && (expected == keysym || expected == base))
+            || crate::config::ControlsConfig::matches_digit_key(key, evdev)
+    });
+    if matched_spin {
+        app_state.physics_spin_release();
     }
 }
 
-/// Зажат Super.
+/// Returns true if Super (Logo) is currently held.
 pub(super) fn super_held(state: &AppState) -> bool {
     state
         .seat
@@ -66,8 +84,6 @@ pub(super) fn super_held(state: &AppState) -> bool {
         .unwrap_or(false)
 }
 
-/// Centralized keyboard shortcut handler (shared between winit & libinput).
-/// `keysym` — с учётом модификаторов, `base` — латинская клавиша без Shift.
 fn handle_key(
     app_state: &mut AppState,
     modifiers: &smithay::input::keyboard::ModifiersState,
@@ -76,15 +92,23 @@ fn handle_key(
     evdev: u32,
     key_state: KeyState,
 ) -> FilterResult<()> {
-    // Ctrl+Alt+F1..F12 → switch virtual terminal (TTY / libseat mode).
-    // On standard Linux XKB keymaps, Ctrl+Alt+Fn produces XKB_KEY_XF86Switch_VT_N
-    // (not KEY_Fn). We handle both cases.
+    // Ctrl+Alt+F1..F12 -> switch virtual terminal (TTY / libseat mode).
+    // Match XF86Switch_VT_n, modified/base F1..F12 keysyms, or raw evdev F1..F12
+    // even if another modifier (e.g. Super) got stuck.
     if key_state == KeyState::Pressed {
         let vt_from_xf86 = (0x1008_FE01..=0x1008_FE0C)
             .contains(&keysym)
             .then(|| (keysym - 0x1008_FE00) as i32);
-        let vt_from_fn = if modifiers.ctrl && modifiers.alt && !modifiers.logo {
+        let vt_from_evdev = match evdev {
+            59..=68 => Some((evdev - 58) as i32), // KEY_F1..KEY_F10
+            87 => Some(11),                       // KEY_F11
+            88 => Some(12),                       // KEY_F12
+            _ => None,
+        };
+        let vt_from_fn = if modifiers.ctrl && modifiers.alt {
             vt_number_from_keysym(keysym)
+                .or_else(|| vt_number_from_keysym(base))
+                .or(vt_from_evdev)
         } else {
             None
         };
@@ -92,11 +116,11 @@ fn handle_key(
             if let Some(mut session) = app_state.session.clone() {
                 match session.change_vt(vt) {
                     Ok(_) => {
-                        println!("[VT] переключение на VT{vt} успешно");
+                        println!("[VT] switched to VT{vt}");
                         return FilterResult::Intercept(());
                     }
                     Err(e) => {
-                        eprintln!("[VT] ошибка переключения на VT{vt}: {e:?}");
+                        eprintln!("[VT] failed to switch to VT{vt}: {e:?}");
                     }
                 }
             }
@@ -107,22 +131,32 @@ fn handle_key(
     if app_state.locked {
         return FilterResult::Forward;
     }
-    if key_state == KeyState::Pressed {
-        let command = app_state
-            .config
-            .binds
-            .iter()
-            .find(|b| crate::runtime::binding_matches(&b.key, modifiers, keysym, base))
-            .map(|b| b.command.clone());
-        if let Some(command) = command {
-            app_state.run_command(&command);
-            return FilterResult::Intercept(());
+
+    // Honor zwp-keyboard-shortcuts-inhibitor-v1 for the focused surface.
+    {
+        use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitorSeat;
+        let inhibited = app_state
+            .seat
+            .get_keyboard()
+            .and_then(|k| k.current_focus())
+            .and_then(|f| f.surface())
+            .is_some_and(|s| {
+                let root = crate::input::constraints::root_surface(&s);
+                app_state
+                    .seat
+                    .keyboard_shortcuts_inhibitor_for_surface(&root)
+                    .is_some_and(|i| i.is_active())
+                    || app_state
+                        .seat
+                        .keyboard_shortcuts_inhibitor_for_surface(&s)
+                        .is_some_and(|i| i.is_active())
+            });
+        if inhibited {
+            return FilterResult::Forward;
         }
     }
 
-    // Клавиши внутри активного инструмента (материал 1–4, Delete, Esc) —
-    // без Super, чтобы рисовать было удобно. Только в физике: в тайлинге
-    // инструментов нет, и клавиши принадлежат клиенту.
+    // Active physics tool keys (1-4, Delete, Esc, Tab) work without Super in Physics mode.
     if key_state == KeyState::Pressed
         && !modifiers.logo
         && app_state.layout_mode == LayoutMode::Physics
@@ -132,157 +166,208 @@ fn handle_key(
         return FilterResult::Intercept(());
     }
 
-    // Super+цифра — рабочий стол, Super+Shift+цифра — перенести туда окно.
-    // По физической клавише: работает в любой раскладке и с Shift.
-    if key_state == KeyState::Pressed && modifiers.logo {
-        if let Some(idx) = workspace_from_evdev(evdev) {
-            if idx < app_state.workspaces.len() {
-                if modifiers.shift {
-                    app_state.move_focused_to_workspace(idx);
-                } else {
-                    app_state.switch_workspace(idx);
-                }
-                return FilterResult::Intercept(());
-            }
+    if key_state != KeyState::Pressed {
+        // Release of spin keys when Super was released before the key.
+        if key_state == KeyState::Released && app_state.spin_dir != 0.0 {
+            handle_intercepted_release(app_state, keysym, base, evdev);
         }
-    }
-
-    // Бинд совпадает по символу с модификаторами, по латинскому символу
-    // без них (кириллица) или — для цифр — по физической клавише
-    // (AZERTY: «1» на первом уровне даёт `&`).
-    let mk = |name: &str| {
-        use crate::config::ControlsConfig as C;
-        C::matches_key(name, keysym)
-            || C::matches_key(name, base)
-            || C::matches_digit_key(name, evdev)
-    };
-
-    // Камера и вращение не трогают полноэкранное окно (игра).
-    if app_state.layout_mode == LayoutMode::Physics && app_state.fullscreen_window().is_none() {
-        if modifiers.logo && key_state == KeyState::Pressed {
-            if base == xkb::KEY_minus {
-                app_state.zoom_camera(1.0 / 1.1);
-                return FilterResult::Intercept(());
-            }
-            if base == xkb::KEY_equal {
-                app_state.zoom_camera(1.1);
-                return FilterResult::Intercept(());
-            }
-            if base == xkb::KEY_0 {
-                app_state.reset_camera();
-                return FilterResult::Intercept(());
-            }
-        }
-
-        // Spin hold/release: клавиши из controls.spin_left / spin_right.
-        let ctrl = &app_state.config.controls;
-        let is_left = mk(&ctrl.spin_left);
-        let is_right = mk(&ctrl.spin_right);
-        if is_left || is_right {
-            if key_state == KeyState::Pressed && modifiers.logo {
-                app_state.physics_spin_hold(if is_left { -1.0 } else { 1.0 });
-                return FilterResult::Intercept(());
-            }
-            if key_state == KeyState::Released && app_state.spin_dir != 0.0 {
-                let holding_left = app_state.spin_dir < 0.0;
-                let holding_right = app_state.spin_dir > 0.0;
-                if (is_left && holding_left) || (is_right && holding_right) {
-                    app_state.physics_spin_release();
-                    return FilterResult::Intercept(());
-                }
-            }
-        }
-    }
-
-    if key_state != KeyState::Pressed || !modifiers.logo {
         return FilterResult::Forward;
     }
 
-    let ctrl = app_state.config.controls.clone();
-    let step = app_state.config.physics.camera_step;
-
-    if mk(&ctrl.spawn_terminal) {
-        app_state.run_command(&ctrl.terminal);
-        return FilterResult::Intercept(());
-    }
-
-    if mk(&ctrl.reload) {
-        app_state.reload_config();
-        return FilterResult::Intercept(());
-    }
-    if mk(&ctrl.toggle_floating) {
-        app_state.toggle_tiled_floating();
-        return FilterResult::Intercept(());
-    }
-
-    if ctrl.quit.iter().any(|k| mk(k)) {
-        app_state.running = false;
-        return FilterResult::Intercept(());
-    }
-
-    type Action = fn(&mut AppState);
-    let actions: [(&str, Action); 17] = [
-        (&ctrl.fullscreen, AppState::toggle_fullscreen_focused),
-        (&ctrl.toggle_physics, AppState::toggle_physics),
-        // Режимы гравитации (концепт §1).
-        (&ctrl.gravity_normal, AppState::gravity_normal),
-        (&ctrl.gravity_tiling, AppState::gravity_tiling),
-        (&ctrl.float_window, AppState::toggle_float_focused),
-        (&ctrl.gravity_zero, AppState::toggle_zero_gravity),
-        // Инструменты и окна.
-        (&ctrl.draw_tool, AppState::toggle_draw_tool),
-        (&ctrl.knife_tool, AppState::toggle_knife_tool),
-        (&ctrl.weld_windows, |s| {
-            s.start_link_tool(crate::physics::LinkKind::Weld)
-        }),
-        (&ctrl.spring_windows, |s| {
-            s.start_link_tool(crate::physics::LinkKind::Spring)
-        }),
-        (&ctrl.rope_windows, |s| {
-            s.start_link_tool(crate::physics::LinkKind::Rope)
-        }),
-        (&ctrl.unlink_window, AppState::unlink_focused),
-        (&ctrl.toggle_soft, AppState::toggle_soft_focused),
-        (&ctrl.restore_window, AppState::restore_focused_window),
-        (&ctrl.gather_windows, AppState::gather_windows),
-        (&ctrl.save_session, AppState::save_session),
-        (&ctrl.close_window, close_focused),
-    ];
-    for (name, action) in actions {
-        if mk(name) {
-            action(app_state);
+    // Unified binding lookup (user [[binds]] > legacy [controls] > defaults).
+    let binds = app_state.config.effective_binds();
+    for b in binds {
+        if !crate::runtime::binding_matches_with_evdev(&b.key, modifiers, keysym, base, Some(evdev))
+        {
+            continue;
+        }
+        if let Some(cmd) = &b.exec
+            && !cmd.trim().is_empty()
+        {
+            app_state.run_command(cmd);
             return FilterResult::Intercept(());
         }
-    }
-
-    let arrows = [
-        (&ctrl.camera_right, (1.0, 0.0)),
-        (&ctrl.camera_left, (-1.0, 0.0)),
-        (&ctrl.camera_up, (0.0, -1.0)),
-        (&ctrl.camera_down, (0.0, 1.0)),
-    ];
-    for (name, (dx, dy)) in arrows {
-        if mk(name) {
-            if app_state.layout_mode == LayoutMode::Physics {
-                if app_state.fullscreen_window().is_none() {
-                    app_state.move_camera(dx * step, dy * step);
-                }
-            } else {
-                app_state.focus_direction(dx, dy);
+        if let Some(action) = &b.action {
+            if execute_bind_action(app_state, action) {
+                return FilterResult::Intercept(());
             }
-            return FilterResult::Intercept(());
         }
     }
 
     FilterResult::Forward
 }
 
-fn close_focused(state: &mut AppState) {
-    if let Some(win) = state.get_focused_window() {
-        if let Some(toplevel) = win.toplevel() {
-            toplevel.send_close();
-        } else if let Some(x11) = win.x11_surface() {
-            let _ = x11.close();
+pub fn execute_bind_action(state: &mut AppState, action: &BindAction) -> bool {
+    let step = state.config.physics.camera_step;
+    match action {
+        BindAction::Close => state.close_focused_window(),
+        BindAction::Quit => state.running = false,
+        BindAction::Reload => {
+            let _ = state.reload_config();
+        }
+        BindAction::Fullscreen => state.toggle_fullscreen_focused(),
+        BindAction::ToggleFloating => state.toggle_tiled_floating(),
+        BindAction::TogglePhysics => state.toggle_physics(),
+        BindAction::FocusLeft => {
+            if state.layout_mode == LayoutMode::Physics {
+                if state.fullscreen_window().is_none() {
+                    state.move_camera(-step, 0.0);
+                }
+            } else {
+                state.focus_direction(-1.0, 0.0);
+            }
+        }
+        BindAction::FocusRight => {
+            if state.layout_mode == LayoutMode::Physics {
+                if state.fullscreen_window().is_none() {
+                    state.move_camera(step, 0.0);
+                }
+            } else {
+                state.focus_direction(1.0, 0.0);
+            }
+        }
+        BindAction::FocusUp => {
+            if state.layout_mode == LayoutMode::Physics {
+                if state.fullscreen_window().is_none() {
+                    state.move_camera(0.0, -step);
+                }
+            } else {
+                state.focus_direction(0.0, -1.0);
+            }
+        }
+        BindAction::FocusDown => {
+            if state.layout_mode == LayoutMode::Physics {
+                if state.fullscreen_window().is_none() {
+                    state.move_camera(0.0, step);
+                }
+            } else {
+                state.focus_direction(0.0, 1.0);
+            }
+        }
+        BindAction::FocusNext => state.focus_next(true),
+        BindAction::FocusPrev => state.focus_next(false),
+        BindAction::MoveLeft => state.move_focused_in_direction(-1.0, 0.0),
+        BindAction::MoveRight => state.move_focused_in_direction(1.0, 0.0),
+        BindAction::MoveUp => state.move_focused_in_direction(0.0, -1.0),
+        BindAction::MoveDown => state.move_focused_in_direction(0.0, 1.0),
+        BindAction::ResizeLeft => state.resize_focused_in_direction(-1.0, 0.0),
+        BindAction::ResizeRight => state.resize_focused_in_direction(1.0, 0.0),
+        BindAction::ResizeUp => state.resize_focused_in_direction(0.0, -1.0),
+        BindAction::ResizeDown => state.resize_focused_in_direction(0.0, 1.0),
+        BindAction::ToggleSplit => state.toggle_focused_split(),
+        BindAction::Equalize => state.equalize_tiles(),
+        BindAction::Workspace(n) => {
+            if *n > 0 && *n <= state.workspaces.len() {
+                state.switch_workspace(*n - 1);
+            }
+        }
+        BindAction::WorkspaceNext => {
+            if !state.workspaces.is_empty() {
+                let next = (state.active_workspace + 1) % state.workspaces.len();
+                state.switch_workspace(next);
+            }
+        }
+        BindAction::WorkspacePrev => {
+            if !state.workspaces.is_empty() {
+                let prev = (state.active_workspace + state.workspaces.len() - 1)
+                    % state.workspaces.len();
+                state.switch_workspace(prev);
+            }
+        }
+        BindAction::MoveToWorkspace(n) => {
+            if *n > 0 && *n <= state.workspaces.len() {
+                state.move_focused_to_workspace(*n - 1);
+            }
+        }
+        BindAction::MoveToWorkspaceAndFollow(n) => {
+            if *n > 0 && *n <= state.workspaces.len() {
+                state.move_focused_to_workspace(*n - 1);
+                state.switch_workspace(*n - 1);
+            }
+        }
+        BindAction::FocusOutputNext => state.focus_output_next(),
+        BindAction::MoveToOutputNext => state.move_focused_to_output_next(),
+        BindAction::GravityNormal => state.gravity_normal(),
+        BindAction::GravityTiling => state.gravity_tiling(),
+        BindAction::FloatWindow => state.toggle_float_focused(),
+        BindAction::GravityZero => state.toggle_zero_gravity(),
+        BindAction::DrawTool => state.toggle_draw_tool(),
+        BindAction::KnifeTool => state.toggle_knife_tool(),
+        BindAction::WeldWindows => state.start_link_tool(crate::physics::LinkKind::Weld),
+        BindAction::SpringWindows => state.start_link_tool(crate::physics::LinkKind::Spring),
+        BindAction::RopeWindows => state.start_link_tool(crate::physics::LinkKind::Rope),
+        BindAction::UnlinkWindow => state.unlink_focused(),
+        BindAction::ToggleSoft => state.toggle_soft_focused(),
+        BindAction::RestoreWindow => state.restore_focused_window(),
+        BindAction::GatherWindows => state.gather_windows(),
+        BindAction::SaveSession => state.save_session(),
+        BindAction::CameraLeft => {
+            if state.layout_mode == LayoutMode::Physics && state.fullscreen_window().is_none() {
+                state.move_camera(-step, 0.0);
+            }
+        }
+        BindAction::CameraRight => {
+            if state.layout_mode == LayoutMode::Physics && state.fullscreen_window().is_none() {
+                state.move_camera(step, 0.0);
+            }
+        }
+        BindAction::CameraUp => {
+            if state.layout_mode == LayoutMode::Physics && state.fullscreen_window().is_none() {
+                state.move_camera(0.0, -step);
+            }
+        }
+        BindAction::CameraDown => {
+            if state.layout_mode == LayoutMode::Physics && state.fullscreen_window().is_none() {
+                state.move_camera(0.0, step);
+            }
+        }
+        BindAction::CameraZoomIn => {
+            if state.layout_mode == LayoutMode::Physics && state.fullscreen_window().is_none() {
+                state.zoom_camera(1.1);
+            } else {
+                return false;
+            }
+        }
+        BindAction::CameraZoomOut => {
+            if state.layout_mode == LayoutMode::Physics && state.fullscreen_window().is_none() {
+                state.zoom_camera(1.0 / 1.1);
+            } else {
+                return false;
+            }
+        }
+        BindAction::CameraReset => {
+            if state.layout_mode == LayoutMode::Physics && state.fullscreen_window().is_none() {
+                state.reset_camera();
+            } else {
+                return false;
+            }
+        }
+        BindAction::SpinLeft => {
+            if state.layout_mode == LayoutMode::Physics && state.fullscreen_window().is_none() {
+                state.physics_spin_hold(-1.0);
+            } else {
+                return false;
+            }
+        }
+        BindAction::SpinRight => {
+            if state.layout_mode == LayoutMode::Physics && state.fullscreen_window().is_none() {
+                state.physics_spin_hold(1.0);
+            } else {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+impl AppState {
+    pub fn close_focused_window(&mut self) {
+        if let Some(win) = self.get_focused_window() {
+            if let Some(toplevel) = win.toplevel() {
+                toplevel.send_close();
+            } else if let Some(x11) = win.x11_surface() {
+                let _ = x11.close();
+            }
         }
     }
 }
@@ -291,4 +376,62 @@ fn vt_number_from_keysym(keysym: u32) -> Option<i32> {
     (xkb::KEY_F1..=xkb::KEY_F12)
         .contains(&keysym)
         .then(|| (keysym - xkb::KEY_F1 + 1) as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intercepted_spin_release_clears_spin_dir() {
+        let display = smithay::reexports::wayland_server::Display::<AppState>::new().unwrap();
+        let event_loop = smithay::reexports::calloop::EventLoop::<AppState>::try_new().unwrap();
+        let mut state = AppState::new_for_backend(display.handle(), event_loop.handle(), false);
+        state.layout_mode = LayoutMode::Physics;
+        let kbd = state.seat.get_keyboard().unwrap();
+        let run = |state: &mut AppState, evdev: u32, ks: KeyState| {
+            kbd.input(
+                state,
+                (evdev + 8).into(),
+                ks,
+                SERIAL_COUNTER.next_serial(),
+                0,
+                |app_state, modifiers, keysym| {
+                    let modified = u32::from(keysym.modified_sym());
+                    let base = keysym
+                        .raw_latin_sym_or_raw_current_sym()
+                        .map(u32::from)
+                        .unwrap_or(modified);
+                    let code = keysym.raw_code().raw().saturating_sub(8);
+                    if ks == KeyState::Released && app_state.intercepted_keys.remove(&code) {
+                        handle_intercepted_release(app_state, modified, base, code);
+                        return FilterResult::Intercept(());
+                    }
+                    let res = handle_key(app_state, modifiers, modified, base, code, ks);
+                    if ks == KeyState::Pressed && matches!(res, FilterResult::Intercept(_)) {
+                        app_state.intercepted_keys.insert(code);
+                    }
+                    res
+                },
+            )
+        };
+        run(&mut state, 125, KeyState::Pressed);
+        state.spin_dir = -1.0;
+        state.intercepted_keys.insert(30);
+        run(&mut state, 30, KeyState::Released);
+        assert_eq!(state.spin_dir, 0.0);
+    }
+
+    #[test]
+    fn extra_modifier_does_not_trigger_super_q_quit() {
+        let display = smithay::reexports::wayland_server::Display::<AppState>::new().unwrap();
+        let event_loop = smithay::reexports::calloop::EventLoop::<AppState>::try_new().unwrap();
+        let mut state = AppState::new_for_backend(display.handle(), event_loop.handle(), false);
+        let mut mods = smithay::input::keyboard::ModifiersState::default();
+        mods.logo = true;
+        mods.shift = true;
+        let res = handle_key(&mut state, &mods, xkb::KEY_Q, xkb::KEY_q, 16, KeyState::Pressed);
+        assert!(matches!(res, FilterResult::Forward));
+        assert!(state.running);
+    }
 }

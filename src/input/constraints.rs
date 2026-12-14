@@ -83,7 +83,13 @@ pub fn describe(ptr: &PointerHandle<AppState>) -> String {
 /// Корень дерева поверхностей (подповерхность → её окно).
 pub fn root_surface(surface: &WlSurface) -> WlSurface {
     let mut root = surface.clone();
-    while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
+    for _ in 0..64 {
+        let Some(parent) = smithay::wayland::compositor::get_parent(&root) else {
+            break;
+        };
+        if parent == root {
+            break;
+        }
         root = parent;
     }
     root
@@ -104,8 +110,8 @@ fn allowed(state: &AppState, surface: &WlSurface, keyboard_focus: Option<&WlSurf
         return true;
     }
     let fullscreen = state
-        .fullscreen_window()
-        .is_some_and(|w| w.wl_surface().as_deref() == Some(&root));
+        .window_for_surface(&root)
+        .is_some_and(|w| state.is_fullscreen(&w));
     let layer_focused = keyboard_focus.is_some_and(|f| {
         state.space.outputs().any(|o| {
             layer_map_for_output(o)
@@ -173,7 +179,7 @@ impl Activation {
     pub fn place(&self, state: &mut AppState) -> Option<Point<f64, Logical>> {
         let hint = self.hint?;
         if let Some(origin) = state.surface_screen_origin(&self.surface) {
-            state.pointer_location = origin + hint;
+            state.pointer_location = state.constrain_pointer(origin + hint);
             state.needs_render = true;
         }
         Some(self.origin + hint)
@@ -212,6 +218,8 @@ impl PointerConstraintsHandler for AppState {
         if !self.pending_constraints.contains(surface) {
             self.pending_constraints.push(surface.clone());
         }
+        // Trigger activation on flush_pointer_refresh even if the client does not commit again.
+        self.queue_pointer_refresh();
     }
 
     fn cursor_position_hint(
@@ -232,7 +240,7 @@ impl PointerConstraintsHandler for AppState {
             return;
         }
         if let Some(origin) = self.surface_screen_origin(surface) {
-            let pos = origin + location;
+            let pos = self.constrain_pointer(origin + location);
             pointer.set_location(pos);
             self.pointer_location = pos;
             self.needs_render = true;
@@ -252,13 +260,11 @@ impl AppState {
         let Some(ptr) = self.seat.get_pointer() else {
             return;
         };
+        let root = root_surface(surface);
         if ptr.current_focus().as_ref() != Some(surface) {
-            // Полноэкранная игра закрывает весь экран: указатель переводим на
-            // неё сразу, не дожидаясь движения мыши (захват включится при
-            // входе). Остальным — при входе указателя на поверхность.
             let fullscreen = self
-                .fullscreen_window()
-                .is_some_and(|w| w.wl_surface().as_deref() == Some(surface));
+                .window_for_surface(&root)
+                .is_some_and(|w| self.is_fullscreen(&w));
             if fullscreen {
                 crate::input::refresh_pointer_focus(self);
             }
@@ -308,25 +314,88 @@ impl AppState {
     /// Где на экране начало поверхности окна (тайлинг или полноэкранное
     /// окно; в физике окна повёрнуты/масштабированы — `None`).
     pub fn surface_screen_origin(&self, surface: &WlSurface) -> Option<Point<f64, Logical>> {
-        let window = self.window_for_surface(surface)?;
+        let root = root_surface(surface);
+        let window = self.window_for_surface(&root)?;
         let geo_loc = window.geometry().loc;
+        let sub_offset = surface_offset_in_window(&window, surface);
         if self.is_fullscreen(&window) {
-            return Some((Point::<i32, Logical>::default() - geo_loc).to_f64());
+            let fs_loc = self.fullscreen_rect_for(&window).loc;
+            return Some((fs_loc - geo_loc + sub_offset).to_f64());
         }
-        if self.layout_mode != LayoutMode::Tiling {
+        let ws_idx = self.workspace_of_window(&window);
+        let mode = if ws_idx == self.active_workspace {
+            self.layout_mode
+        } else {
+            self.workspaces.get(ws_idx)?.layout_mode
+        };
+        if mode != LayoutMode::Tiling {
             return None;
         }
         let loc = self.space.element_location(&window)?;
-        Some((loc - geo_loc).to_f64())
+        Some((loc - geo_loc + sub_offset).to_f64())
     }
 }
 
-/// Экранный прямоугольник окна, в котором удерживается курсор (confine).
+fn surface_offset_in_window(
+    window: &smithay::desktop::Window,
+    target: &WlSurface,
+) -> Point<i32, Logical> {
+    if window.wl_surface().as_deref() == Some(target) {
+        return (0, 0).into();
+    }
+    let mut cur = target.clone();
+    let mut acc: Point<i32, Logical> = (0, 0).into();
+    while let Some(parent) = smithay::wayland::compositor::get_parent(&cur) {
+        let loc = smithay::wayland::compositor::with_states(&cur, |states| {
+            states
+                .cached_state
+                .get::<smithay::wayland::compositor::SubsurfaceCachedState>()
+                .current()
+                .location
+        });
+        acc += loc;
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+        if window.wl_surface().as_deref() == Some(&cur) {
+            break;
+        }
+    }
+    acc
+}
+
+/// Screen-space rectangle confining the pointer (`confine_pointer`).
 fn confine_rect(state: &AppState, surface: &WlSurface) -> Option<Rectangle<f64, Logical>> {
     let origin = state.surface_screen_origin(surface)?;
-    let window = state.any_window_for_surface(surface)?;
+    let root = root_surface(surface);
+    let window = state.any_window_for_surface(&root)?;
     let geo = window.geometry();
-    Some(Rectangle::new(origin + geo.loc.to_f64(), geo.size.to_f64()))
+    let mut rect = Rectangle::new(origin + geo.loc.to_f64(), geo.size.to_f64());
+    if let Some(tile) = state.tile_rect(&window)
+        && !state.is_fullscreen(&window)
+    {
+        rect = rect.intersection(tile.to_f64())?;
+    }
+    if let Some(ptr) = state.seat.get_pointer() {
+        let region = with_pointer_constraint(surface, &ptr, |c| {
+            c.and_then(|c| c.region().cloned())
+        });
+        if let Some(region) = region {
+            let rects: Vec<_> = region
+                .rects
+                .into_iter()
+                .filter(|(kind, _)| {
+                    matches!(kind, smithay::wayland::compositor::RectangleKind::Add)
+                })
+                .map(|(_, r)| Rectangle::new(origin + r.loc.to_f64(), r.size.to_f64()))
+                .collect();
+            if let Some(r) = rects.into_iter().reduce(|a, b| a.merge(b)) {
+                rect = rect.intersection(r)?;
+            }
+        }
+    }
+    Some(rect)
 }
 
 // ── Глобалы ────────────────────────────────────────────────────────────
@@ -371,4 +440,113 @@ smithay::reexports::wayland_server::delegate_dispatch!(AppState: [
 smithay::reexports::wayland_server::delegate_dispatch!(AppState: [
     ZwpLockedPointerV1: PointerConstraintUserData<AppState>
 ] => PointerConstraintsState);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
+    use smithay::reexports::calloop::EventLoop;
+    use smithay::reexports::wayland_server::Display;
+    use smithay::wayland::seat::WaylandFocus;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    #[test]
+    fn nonzero_screen_origin_reports_window_location() {
+        let mut display = Display::<AppState>::new().unwrap();
+        let event_loop = EventLoop::try_new().unwrap();
+        let mut state = AppState::new_for_backend(display.handle(), event_loop.handle(), false);
+        let out = Output::new(
+            "DP-1".into(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "test".into(),
+                model: "test".into(),
+            },
+        );
+        out.change_current_state(
+            Some(Mode {
+                size: (1920, 1080).into(),
+                refresh: 60000,
+            }),
+            None,
+            None,
+            Some((1000, 0).into()),
+        );
+        state.space.map_output(&out, (1000, 0));
+        state.ensure_output_workspaces();
+
+        let (mut stream, server) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        display
+            .handle()
+            .insert_client(server, Arc::new(crate::state::ClientState::default()))
+            .unwrap();
+        let send = |s: &mut UnixStream, obj: u32, op: u16, args: &[u8]| {
+            s.write_all(&obj.to_ne_bytes()).unwrap();
+            s.write_all(&(((8 + args.len() as u32) << 16) | op as u32).to_ne_bytes())
+                .unwrap();
+            s.write_all(args).unwrap();
+        };
+        send(&mut stream, 1, 1, &2u32.to_ne_bytes());
+        for _ in 0..3 {
+            display.dispatch_clients(&mut state).unwrap();
+            display.flush_clients().unwrap();
+        }
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = stream.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buf[..n]);
+        }
+        let mut at = 0;
+        let mut globals = Vec::new();
+        while at + 8 <= bytes.len() {
+            let obj = u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
+            let hdr = u32::from_ne_bytes(bytes[at + 4..at + 8].try_into().unwrap());
+            let len = (hdr >> 16) as usize;
+            if obj == 2 && (hdr as u16) == 0 {
+                let name = u32::from_ne_bytes(bytes[at + 8..at + 12].try_into().unwrap());
+                let slen = u32::from_ne_bytes(bytes[at + 12..at + 16].try_into().unwrap()) as usize;
+                globals.push((name, bytes[at + 16..at + 16 + slen - 1].to_vec()));
+            }
+            at += len;
+        }
+        for (iface, id, ver) in [
+            (&b"wl_compositor"[..], 3u32, 4u32),
+            (&b"xdg_wm_base"[..], 4u32, 1u32),
+        ] {
+            let name = globals.iter().find(|(_, g)| g.as_slice() == iface).unwrap().0;
+            let mut args = Vec::from(name.to_ne_bytes());
+            args.extend_from_slice(&((iface.len() + 1) as u32).to_ne_bytes());
+            args.extend_from_slice(iface);
+            args.push(0);
+            while args.len() % 4 != 0 {
+                args.push(0);
+            }
+            args.extend_from_slice(&ver.to_ne_bytes());
+            args.extend_from_slice(&id.to_ne_bytes());
+            send(&mut stream, 2, 0, &args);
+        }
+        send(&mut stream, 3, 0, &5u32.to_ne_bytes());
+        send(&mut stream, 4, 2, &[6u32.to_ne_bytes(), 5u32.to_ne_bytes()].concat());
+        send(&mut stream, 6, 1, &7u32.to_ne_bytes());
+        send(&mut stream, 5, 6, &[]);
+        for _ in 0..3 {
+            display.dispatch_clients(&mut state).unwrap();
+            display.flush_clients().unwrap();
+        }
+        let win = state.space.elements().next().cloned().unwrap();
+        state.space.map_element(win.clone(), (1120, 40), false);
+        let surf = win.wl_surface().unwrap();
+        assert_eq!(
+            state.surface_screen_origin(&surf),
+            Some(Point::from((1120.0, 40.0)))
+        );
+    }
+}
 smithay::delegate_relative_pointer!(AppState);

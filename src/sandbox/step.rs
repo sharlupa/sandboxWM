@@ -60,9 +60,15 @@ impl AppState {
         if let Some((x, y)) = drag_target {
             phys.drag_update(v2(x, y));
         }
+        let phys_dt = phys.dt();
         let steps = phys.advance(elapsed as f32);
         let mut moving = phys.any_moving() || spin.is_some();
-        moving |= self.step_soft(elapsed as f32);
+        let soft_dt = if steps > 0 {
+            steps as f32 * phys_dt
+        } else {
+            elapsed as f32
+        };
+        moving |= self.step_soft(soft_dt);
 
         // Плавная камера (Lerp).
         let lerp = self.config.physics.camera_lerp.clamp(0.01, 1.0);
@@ -87,8 +93,8 @@ impl AppState {
         }
     }
 
-    /// Нужно ли держать кадры (физика/камера/переход ещё в движении).
-    pub fn physics_animating(&self) -> bool {
+    /// Нужно ли держать кадры (физика/камера/переход ещё в движении) на этом столе.
+    fn active_workspace_physics_animating(&self) -> bool {
         if self.layout_mode != LayoutMode::Physics {
             return false;
         }
@@ -98,6 +104,28 @@ impl AppState {
             || self.soft_grab.is_some()
             || self.soft.values().any(|s| s.mesh.is_active())
             || self.target_camera_offset != self.camera_offset
+    }
+
+    /// Нужно ли держать кадры (физика/камера/переход ещё в движении) на любом видимом столе.
+    pub fn physics_animating(&self) -> bool {
+        if self.active_workspace_physics_animating() {
+            return true;
+        }
+        for &ws_idx in self.active_workspaces.values() {
+            if ws_idx == self.active_workspace {
+                continue;
+            }
+            if let Some(ws) = self.workspaces.get(ws_idx) {
+                if ws.layout_mode == LayoutMode::Physics
+                    && (ws.physics.as_ref().map_or(false, |p| p.any_moving())
+                        || ws.soft.values().any(|s| s.mesh.is_active())
+                        || ws.target_camera_offset != ws.camera_offset)
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Обновляет позиции окон в [`Space`] (output enter/leave, кадры) и
@@ -110,11 +138,15 @@ impl AppState {
         if self.layout_mode != LayoutMode::Physics {
             return;
         }
+        let cur_ws = self.active_workspace;
         let order: Vec<Window> = self.space.elements().cloned().collect();
         let mut moved = false;
         for window in &order {
             // Полноэкранное окно стоит в начале экрана (place_fullscreen_window).
-            if Self::is_override_redirect(window) || self.is_fullscreen(window) {
+            if Self::is_override_redirect(window)
+                || self.is_fullscreen(window)
+                || self.workspace_of_window(window) != cur_ws
+            {
                 continue;
             }
             let Some(piece) = self.main_piece(window).cloned() else {
@@ -134,12 +166,14 @@ impl AppState {
             }
             // X11: X-геометрия в ЭКРАННЫХ координатах — X-сервер клампит
             // указатель к своему экрану, мировые координаты рвут клики CEF.
+            // ВАЖНО: размер окна остаётся логическим (`sz`), без умножения на
+            // `camera_zoom`, иначе при zoom != 1 возникает экспоненциальный цикл ресайза.
             if let Some(x11) = window.x11_surface() {
                 let (ox, oy) = xf.apply(0.0, 0.0);
-                let target = Rectangle::new(
-                    (ox.round() as i32, oy.round() as i32).into(),
-                    window.geometry().size,
-                );
+                let sz = window.geometry().size;
+                let w = sz.w.max(1);
+                let h = sz.h.max(1);
+                let target = Rectangle::new((ox.round() as i32, oy.round() as i32).into(), (w, h).into());
                 if x11.geometry() != target {
                     let _ = x11.configure(target);
                 }

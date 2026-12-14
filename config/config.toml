@@ -1,0 +1,218 @@
+# sandboxWM configuration
+#
+# Lookup order (first existing match):
+#   1. --config <path>
+#   2. $SANDBOXWM_CONFIG (file or legacy *.conf directory)
+#   3. $XDG_CONFIG_HOME/sandboxWM/config.toml
+#   4. ~/.config/sandboxWM/config.toml
+#   5. ./config/config.toml
+#   6. /etc/xdg/sandboxWM/config.toml or /usr/share/sandboxWM/config.toml
+#
+# Optional modular includes (relative to this file's directory):
+# include = ["conf.d/*.toml"]
+
+[general]
+# gpu = "/dev/dri/card1" # Override DRM device; changing requires restart.
+default_mode = "tiling"   # "tiling" | "physics"
+focus_follows_mouse = false
+cursor_warp = false
+default_binds = true
+
+[env]
+# QT_QPA_PLATFORM = "wayland"
+# MOZ_ENABLE_WAYLAND = "1"
+# SDL_VIDEODRIVER = "wayland"
+
+[cursor]
+# theme = "Adwaita"
+# size = 24
+
+[startup]
+commands = []
+# commands = ["waybar", "mako", "swaybg -c '#14141f'", "swayidle -w timeout 300 'swaylock -f' timeout 600 'sandboxWM msg dpms off' resume 'sandboxWM msg dpms on'"]
+
+[layout]
+gaps_in = 4
+gaps_out = 8
+default_split_ratio = 0.5
+smart_gaps = false
+default_floating_size = [800, 600]
+
+[appearance]
+background = "#14141f"
+border_width = 2.0
+border_color = "#4a4e5e"
+border_active_color = "#7aa2f7"
+border_floating_color = "#bb9af7"
+
+[workspaces]
+count = 5
+# names = ["term", "web", "code", "media", "misc"]
+
+[input]
+pointer_lock = true
+xwayland_pointer_lock = true
+scroll_factor = 1.0
+
+[input.keyboard]
+layout = ""
+variant = ""
+# options = "grp:alt_shift_toggle,compose:ralt"
+repeat_delay = 200
+repeat_rate = 25
+
+[input.pointer]
+natural_scroll = false
+left_handed = false
+accel_speed = 0.0
+# accel_profile = "flat" # "flat" | "adaptive"
+middle_emulation = false
+
+[input.touchpad]
+tap_to_click = true
+tap_drag = true
+# tap_button_map = "lrm" # "lrm" | "lmr"
+natural_scroll = false
+disable_while_typing = true
+accel_speed = 0.0
+# scroll_method = "two_finger" # "two_finger" | "edge" | "on_button_down" | "no_scroll"
+# click_method = "clickfinger" # "button_areas" | "clickfinger"
+
+# Per-device overrides (match exact libinput device name):
+# [input.devices."Logitech G Pro"]
+# accel_profile = "flat"
+# accel_speed = -0.3
+
+# Native DRM outputs (`sandboxWM msg outputs` prints connector names):
+# [outputs."eDP-1"]
+# mode = "1920x1080@60" # or "preferred"
+# scale = 1.25
+# position = [0, 0]
+# transform = "normal" # "normal" | "90" | "180" | "270" | "flipped*"
+# vrr = false
+# disabled = false
+
+# Custom bindings (override defaults on the same key combo):
+# [[binds]]
+# key = "Super+space"
+# exec = "fuzzel"
+# [[binds]]
+# key = "Super+Shift+q"
+# action = "quit"
+# [[binds]]
+# key = "XF86AudioRaiseVolume"
+# exec = "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+"
+
+# Window rules (match app_id / instance / title with optional '*'/'?' globs):
+# [[window_rules]]
+# app_id = "*pavucontrol*"
+# floating = true
+# size = [900, 600]
+#
+# [[window_rules]]
+# title = "Picture-in-Picture"
+# floating = true
+#
+# [[window_rules]]
+# app_id = "org.gnome.Nautilus"
+# physics_weight = 2.0
+# physics_body = "jelly" # "rigid" | "soft" | "jelly"
+# physics_weightless = false
+
+[physics]
+physics_dt = 0.016666668
+gravity_y = 1500.0
+# floor_y = 2000.0
+floor_half_w = 50000.0
+floor_half_h = 100.0
+floor_visible = true
+floor_color = "#cccccc"
+floor_dots = true
+density = 0.002
+linear_damping = 1.5
+angular_damping = 3.5
+friction = 0.85
+restitution = 0.2
+max_drag_speed = 12000.0
+spin_rate = 2.0
+camera_step = 120.0
+camera_lerp = 0.15
+zoom_min = 0.1
+zoom_max = 3.0
+
+[physics.gravity]
+freeze_transition_secs = 0.35
+freeze_settle_speed = 5.0
+weightless_gravity_y = 0.0
+weightless_linear_damping = 0.3
+
+[physics.drawing]
+min_point_spacing = 8.0
+default_thickness = 12.0
+max_points = 512
+preview_color = "#ffffff"
+default_material = "steel"
+
+[physics.materials.steel]
+friction = 0.8
+restitution = 0.05
+thickness = 12.0
+color = "#8a8f98"
+
+[physics.materials.glue]
+friction = 5.0
+restitution = 0.0
+thickness = 10.0
+color = "#c9a227"
+detach_force = 2000.0
+
+[physics.materials.trampoline]
+friction = 0.3
+restitution = 1.4
+thickness = 10.0
+color = "#3aa1ff"
+
+[physics.materials.rope]
+segment_length = 20.0
+segment_count = 64
+thickness = 6.0
+color = "#b07a48"
+joint_stiffness = 1.0
+pin = "start" # "start" | "both" | "none"
+hook_windows = true
+
+[physics.joints.weld]
+break_force = 0.0
+
+[physics.joints.spring]
+stiffness = 200.0
+damping = 10.0
+rest_length = 0.0
+color = "#7fd18b"
+
+[physics.joints.rope]
+segment_length = 20.0
+max_length = 600.0
+collides_with_linked_windows = false
+
+[physics.soft_body]
+softness = 0.5
+impact_squash = 0.5
+plasticity = 0.7
+jelly_softness = 0.9
+jelly_impact_squash = 0.9
+mesh_resolution = 10
+text_reprojection = true
+
+[physics.slicing]
+min_piece_size = 0.0
+cut_gap = 4.0
+
+[session]
+enabled = true
+autosave = true
+autosave_interval_secs = 60
+save_path = ""
+format = "toml"
+restore_apps = true
+restore_timeout_secs = 30

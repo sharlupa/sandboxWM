@@ -207,10 +207,14 @@ fn v2(x: f64, y: f64) -> Vector {
     Vector::new(x as f32, y as f32)
 }
 
-/// app_id (Wayland) или WM_CLASS class (X11).
+/// app_id (Wayland) или WM_CLASS class / instance (X11).
 pub fn window_app_id(window: &Window) -> String {
     if let Some(x11) = window.x11_surface() {
-        return x11.class();
+        let class = x11.class();
+        if !class.is_empty() {
+            return class;
+        }
+        return x11.instance();
     }
     window
         .toplevel()

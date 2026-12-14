@@ -97,17 +97,21 @@ impl AppState {
         self.exit_fullscreen();
         self.end_resize();
         self.ensure_physics();
+        let cur_ws = self.active_workspace;
         let geoms: Vec<(Window, Rectangle<i32, Logical>)> = self
             .space
             .elements()
-            .filter(|w| !Self::is_override_redirect(w))
-            .filter_map(|w| Some((w.clone(), self.space.element_geometry(w)?)))
+            .filter(|w| !Self::is_override_redirect(w) && self.workspace_of_window(w) == cur_ws)
+            .filter_map(|w| {
+                let geo = self.space.element_geometry(w)?;
+                (geo.size.w > 1 && geo.size.h > 1).then_some((w.clone(), geo))
+            })
             .collect();
 
         let cam_to = self.saved_camera;
         let mut items = Vec::new();
         for (window, geo) in geoms {
-            let existing: Vec<Piece> = self.pieces_of(&window).cloned().collect();
+            let mut existing: Vec<Piece> = self.pieces_of(&window).cloned().collect();
             if existing.is_empty() {
                 let rect = Rectangle::new(
                     (0.0, 0.0).into(),
@@ -117,7 +121,7 @@ impl AppState {
                 let cx = (geo.loc.x as f64 + geo.size.w as f64 * 0.5) / cam_to.2 + cam_to.0;
                 let cy = (geo.loc.y as f64 + geo.size.h as f64 * 0.5) / cam_to.2 + cam_to.1;
                 let props = self.window_override(&window);
-                self.spawn_piece(
+                let id = self.spawn_piece(
                     &window,
                     rect,
                     None,
@@ -128,7 +132,9 @@ impl AppState {
                 if props.floating.unwrap_or(false) {
                     self.set_window_floating(&window, true);
                 }
-                continue;
+                if let Some(p) = self.piece_by_id(id).cloned() {
+                    existing.push(p);
+                }
             }
             let (ww, wh) = (
                 window.geometry().size.w.max(1) as f64,
@@ -271,6 +277,7 @@ impl AppState {
         };
         if t.to_tiling {
             self.set_pieces_enabled(false);
+            self.snapshots.clear();
             self.camera_offset = (0.0, 0.0);
             self.target_camera_offset = (0.0, 0.0);
             self.camera_zoom = 1.0;
@@ -300,6 +307,7 @@ impl AppState {
             }
             self.sync_space_positions();
         }
+        self.queue_pointer_refresh();
         self.needs_render = true;
     }
 
@@ -326,6 +334,12 @@ impl AppState {
         if let Some(phys) = self.physics.as_mut() {
             for id in ids {
                 phys.set_piece_enabled(id, enabled);
+            }
+        }
+        if enabled {
+            for soft in self.soft.values_mut() {
+                soft.prev_vel = None;
+                soft.load = Default::default();
             }
         }
     }

@@ -186,6 +186,7 @@ impl AppState {
         // Полноэкранный размер — временный: тело остаётся прежним.
         if self.layout_mode != LayoutMode::Physics
             || self.transition.is_some()
+            || self.pending_configures.contains(window)
             || self.is_fullscreen(window)
         {
             return;

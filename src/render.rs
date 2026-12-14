@@ -56,8 +56,9 @@ render_elements! {
 /// physical here, so the damage tracker must not scale it a second time.
 pub struct OutputElement {
     inner: CustomRenderElements,
+    inner_scale: f64,
     scale: f64,
-    offset: Point<i32, Physical>,
+    origin: Point<i32, Logical>,
 }
 
 impl OutputElement {
@@ -75,24 +76,47 @@ impl OutputElement {
         match &mut inner {
             CustomRenderElements::Physics(e) => {
                 e.xf = xf.then_after(&e.xf);
-                e.geometry = map_rect(e.geometry, scale, offset);
+                e.geometry = map_rect_from_origin(e.geometry, scale, origin);
             }
             CustomRenderElements::Mesh(e) => e.map_output(scale, offset),
             CustomRenderElements::Overlay(e) => e.map_output(scale, offset),
             _ => {
                 return Self {
                     inner,
+                    inner_scale: 1.0,
                     scale,
-                    offset,
+                    origin,
                 };
             }
         }
         Self {
             inner,
+            inner_scale: 1.0,
             scale: 1.0,
-            offset: (0, 0).into(),
+            origin: (0, 0).into(),
         }
     }
+
+    pub fn new_cursor(inner: CustomRenderElements, scale: f64) -> Self {
+        Self {
+            inner,
+            inner_scale: scale,
+            scale: 1.0,
+            origin: (0, 0).into(),
+        }
+    }
+}
+
+pub(crate) fn map_rect_from_origin(
+    rect: Rectangle<i32, Physical>,
+    scale: f64,
+    origin: Point<i32, Logical>,
+) -> Rectangle<i32, Physical> {
+    let x0 = ((rect.loc.x - origin.x) as f64 * scale).round() as i32;
+    let y0 = ((rect.loc.y - origin.y) as f64 * scale).round() as i32;
+    let x1 = ((rect.loc.x + rect.size.w - origin.x) as f64 * scale).round() as i32;
+    let y1 = ((rect.loc.y + rect.size.h - origin.y) as f64 * scale).round() as i32;
+    Rectangle::new((x0, y0).into(), ((x1 - x0).max(0), (y1 - y0).max(0)).into())
 }
 
 pub(crate) fn map_rect(
@@ -116,7 +140,11 @@ impl Element for OutputElement {
         self.inner.src()
     }
     fn geometry(&self, _: Scale<f64>) -> Rectangle<i32, Physical> {
-        map_rect(self.inner.geometry(1.0.into()), self.scale, self.offset)
+        if self.inner_scale != 1.0 {
+            self.inner.geometry(self.inner_scale.into())
+        } else {
+            map_rect_from_origin(self.inner.geometry(1.0.into()), self.scale, self.origin)
+        }
     }
     fn transform(&self) -> Transform {
         self.inner.transform()
@@ -126,17 +154,30 @@ impl Element for OutputElement {
         _: Scale<f64>,
         commit: Option<CommitCounter>,
     ) -> DamageSet<i32, Physical> {
-        self.inner
-            .damage_since(1.0.into(), commit)
-            .into_iter()
-            .map(|r| r.to_f64().upscale(self.scale).to_i32_up())
-            .collect()
+        if self.inner_scale != 1.0 {
+            self.inner.damage_since(self.inner_scale.into(), commit)
+        } else {
+            self.inner
+                .damage_since(1.0.into(), commit)
+                .into_iter()
+                .map(|r| r.to_f64().upscale(self.scale).to_i32_up())
+                .collect()
+        }
     }
     fn opaque_regions(&self, _: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+        if self.inner_scale != 1.0 {
+            return self.inner.opaque_regions(self.inner_scale.into());
+        }
         self.inner
             .opaque_regions(1.0.into())
             .into_iter()
-            .map(|r| r.to_f64().upscale(self.scale).to_i32_round())
+            .filter_map(|r| {
+                let x0 = (r.loc.x as f64 * self.scale).ceil() as i32;
+                let y0 = (r.loc.y as f64 * self.scale).ceil() as i32;
+                let x1 = ((r.loc.x + r.size.w) as f64 * self.scale).floor() as i32;
+                let y1 = ((r.loc.y + r.size.h) as f64 * self.scale).floor() as i32;
+                (x1 > x0 && y1 > y0).then(|| Rectangle::new((x0, y0).into(), (x1 - x0, y1 - y0).into()))
+            })
             .collect()
     }
     fn alpha(&self) -> f32 {
@@ -408,8 +449,33 @@ impl RenderElement<GlesRenderer> for PhysicsElement {
 
         let tex = match self.inner.texture() {
             WaylandSurfaceTexture::Texture(t) => t,
-            // Однотонные поверхности (single-pixel buffer) не поворачиваем.
-            WaylandSurfaceTexture::SolidColor(_) => return Ok(()),
+            WaylandSurfaceTexture::SolidColor(color) => {
+                let a = self.inner.alpha();
+                let c = [color.r() * a, color.g() * a, color.b() * a, color.a() * a];
+                let v = self.visible;
+                let x0 = self.local.loc.x + v.loc.x;
+                let y0 = self.local.loc.y + v.loc.y;
+                let x1 = x0 + v.size.w;
+                let y1 = y0 + v.size.h;
+                let p0 = self.xf.apply(x0, y0);
+                let p1 = self.xf.apply(x1, y0);
+                let p2 = self.xf.apply(x1, y1);
+                let p3 = self.xf.apply(x0, y1);
+                let mut g = crate::overlay::OverlayGeometry::default();
+                g.triangle(
+                    [p0.0 as f32, p0.1 as f32],
+                    [p1.0 as f32, p1.1 as f32],
+                    [p2.0 as f32, p2.1 as f32],
+                    c,
+                );
+                g.triangle(
+                    [p0.0 as f32, p0.1 as f32],
+                    [p2.0 as f32, p2.1 as f32],
+                    [p3.0 as f32, p3.1 as f32],
+                    c,
+                );
+                return crate::overlay::draw_colored_tris(frame, dst, damage, g.verts());
+            }
         };
         let tex_size = tex.size();
         if src.size.is_empty() || tex_size.is_empty() || self.local.size.is_empty() {
@@ -696,15 +762,29 @@ fn push_surface_elements(
     }
 }
 
-/// Параметры обводки: толщина и цвет (активное окно — свой цвет).
+/// Параметры обводки: толщина и цвет (активное окно — свой цвет, плавающее — свой).
 fn border_style(state: &AppState, window: &Window, focused: Option<&Window>) -> (f32, [f32; 4]) {
     let cfg = &state.config.rendering;
     let color = if focused == Some(window) {
         &cfg.border_active_color
+    } else if state.floating_windows.contains_key(window) {
+        &cfg.border_floating_color
     } else {
         &cfg.border_color
     };
     (cfg.border_width.max(0.0), crate::config::parse_color(color))
+}
+
+fn rect_outline(geo: Rectangle<i32, Logical>, width: f32, color: [f32; 4]) -> OverlayGeometry {
+    let e = width * 0.5;
+    let (x0, y0) = (geo.loc.x as f32 - e, geo.loc.y as f32 - e);
+    let (x1, y1) = (
+        (geo.loc.x + geo.size.w) as f32 + e,
+        (geo.loc.y + geo.size.h) as f32 + e,
+    );
+    let mut g = OverlayGeometry::new();
+    g.outline(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]], width, color);
+    g
 }
 
 /// Обводка куска: прямоугольник снаружи кадра (повёрнутый вместе с окном)
@@ -849,48 +929,92 @@ pub fn collect_physics_elements(
     out
 }
 
-/// Обводки окон в тайлинге: окна не пересекаются, рамки живут в зазорах
-/// между ними — рисуем их позади всех окон.
-fn tiling_borders(state: &mut AppState) -> Vec<CustomRenderElements> {
+/// Tiling scene for workspace `ws_idx` (front-to-back):
+/// OR menus -> floating windows (with per-window border behind each) ->
+/// tiled windows -> tiled borders.
+fn tiling_scene_elements(
+    renderer: &mut GlesRenderer,
+    state: &mut AppState,
+    ws_idx: usize,
+) -> Vec<CustomRenderElements> {
     let focused = state.get_focused_window();
-    let windows: Vec<(Window, Rectangle<i32, Logical>)> = state
-        .space
-        .elements()
-        .filter(|w| !w.x11_surface().is_some_and(|x| x.is_override_redirect()))
-        .filter_map(|w| Some((w.clone(), state.space.element_geometry(w)?)))
-        .collect();
+    let windows: Vec<Window> = state.space.elements().rev().cloned().collect();
     let mut cache = std::mem::take(&mut state.render_cache);
     cache.begin_frame();
     let mut out = Vec::new();
-    for (window, geo) in windows {
-        let (width, color) = border_style(state, &window, focused.as_ref());
-        if width <= 0.0 {
+    let mut tiled_borders = Vec::new();
+
+    // 1. Override-redirect popups/menus above everything else.
+    for window in &windows {
+        if is_override_redirect(window)
+            && let Some(geo) = state.space.element_geometry(window)
+        {
+            out.extend(window_elements(renderer, window, geo.loc, None));
+        }
+    }
+
+    // 2. Floating windows in this workspace, each with its own border right behind it.
+    for window in &windows {
+        if is_override_redirect(window)
+            || state.workspace_of_window(window) != ws_idx
+            || !state.floating_windows.contains_key(window)
+            || state.is_fullscreen(window)
+        {
             continue;
         }
-        // Окно больше тайла обрезано по нему — рамка тоже.
-        let geo = state
-            .tile_rect(&window)
-            .and_then(|tile| tile.intersection(geo))
-            .unwrap_or(geo);
-        let e = width * 0.5;
-        let (x0, y0) = (geo.loc.x as f32 - e, geo.loc.y as f32 - e);
-        let (x1, y1) = (
-            (geo.loc.x + geo.size.w) as f32 + e,
-            (geo.loc.y + geo.size.h) as f32 + e,
-        );
-        let mut g = OverlayGeometry::new();
-        g.outline(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]], width, color);
-        out.extend(cache.border(BorderKey::Window(window), g));
+        let Some(geo) = state.space.element_geometry(window) else {
+            continue;
+        };
+        out.extend(window_elements(renderer, window, geo.loc, None));
+        let (width, color) = border_style(state, window, focused.as_ref());
+        if width > 0.0
+            && let Some(b) = cache.border(
+                BorderKey::Window(window.clone()),
+                rect_outline(geo, width, color),
+            )
+        {
+            out.push(b);
+        }
     }
+
+    // 3. Tiled windows in this workspace.
+    for window in &windows {
+        if is_override_redirect(window)
+            || state.workspace_of_window(window) != ws_idx
+            || state.floating_windows.contains_key(window)
+            || state.is_fullscreen(window)
+        {
+            continue;
+        }
+        let Some(geo) = state.space.element_geometry(window) else {
+            continue;
+        };
+        let crop = state.tile_rect(window);
+        out.extend(window_elements(renderer, window, geo.loc, crop));
+        let (width, color) = border_style(state, window, focused.as_ref());
+        if width > 0.0 {
+            let border_geo = crop.and_then(|tile| tile.intersection(geo)).unwrap_or(geo);
+            if let Some(b) = cache.border(
+                BorderKey::Window(window.clone()),
+                rect_outline(border_geo, width, color),
+            ) {
+                tiled_borders.push(b);
+            }
+        }
+    }
+
+    // 4. Tiled borders live behind all tiled windows in the gaps.
+    out.extend(tiled_borders);
     cache.end_frame();
     state.render_cache = cache;
     out
 }
 
-/// Оверлей физического режима: интерфейс инструментов, мир, пол.
-fn overlay_elements(state: &mut AppState) -> Vec<CustomRenderElements> {
+/// Оверлей физического режима, front-to-back: (поверх окон [ui, world], под окнами [floor]).
+fn overlay_elements(state: &mut AppState) -> (Vec<CustomRenderElements>, Vec<CustomRenderElements>) {
     let layers = state.overlay_geometry();
-    let mut out = Vec::new();
+    let mut front = Vec::new();
+    let mut back = Vec::new();
     for (layer, geometry) in layers.into_iter().enumerate() {
         if geometry.is_empty() {
             continue;
@@ -899,10 +1023,14 @@ fn overlay_elements(state: &mut AppState) -> Vec<CustomRenderElements> {
             .render_cache
             .overlay_commit(layer, geometry.fingerprint());
         if let Some(e) = crate::overlay::OverlayElement::new(id, commit, geometry) {
-            out.push(CustomRenderElements::Overlay(e));
+            if layer < 2 {
+                front.push(CustomRenderElements::Overlay(e));
+            } else {
+                back.push(CustomRenderElements::Overlay(e));
+            }
         }
     }
-    out
+    (front, back)
 }
 
 /// Окно в экранных координатах: начало его геометрии — в `screen_loc`.
@@ -961,29 +1089,6 @@ fn is_override_redirect(window: &Window) -> bool {
         .is_some_and(|x| x.is_override_redirect())
 }
 
-/// Окна тайлинга front-to-back, каждое обрезано по своему тайлу.
-fn tiling_window_elements(
-    renderer: &mut GlesRenderer,
-    state: &AppState,
-) -> Vec<CustomRenderElements> {
-    let mut out = Vec::new();
-    for window in state.space.elements().rev() {
-        if state.is_fullscreen(window) {
-            continue;
-        }
-        let Some(geo) = state.space.element_geometry(window) else {
-            continue;
-        };
-        let crop = if is_override_redirect(window) {
-            None
-        } else {
-            state.tile_rect(window)
-        };
-        out.extend(window_elements(renderer, window, geo.loc, crop));
-    }
-    out
-}
-
 /// X11-меню/тултипы (override-redirect): их координаты всегда экранные.
 fn override_redirect_elements(
     renderer: &mut GlesRenderer,
@@ -1030,25 +1135,42 @@ pub fn frame_elements(
         }
         return elements;
     }
-    // Полноэкранное окно: только оно, его X11-меню и слой overlay — поверх
-    // чёрной подложки, как в niri. Альфа буфера игры тогда ни на что не
-    // влияет: игры пишут в неё что попало (Source — служебные значения, у
-    // оружия в руках тоже), и раньше сквозь кадр проступал цвет фона — игра
-    // выглядела светлее, а оружие в TF2 чернело. Непрозрачное окно подложку
-    // закрывает целиком, и она не мешает выводу буфера прямо на экран.
-    if let Some(window) = state
-        .fullscreen_window()
-        .filter(|_| state.fullscreen_rect() == state.output_geometry(output))
-    {
+    let ws_idx = state
+        .workspace_for_output(&output.name())
+        .unwrap_or(state.active_workspace);
+    // Полноэкранное окно на данном выходе: только оно, его диалоги, X11-меню и слой overlay — поверх чёрной подложки.
+    if let Some(window) = state.fullscreen_on_output(output) {
         let mut elements = layer_elements(renderer, output, &[Layer::Overlay]);
         elements.extend(override_redirect_elements(renderer, state));
-        elements.extend(window_elements(
-            renderer,
-            &window,
-            state.fullscreen_rect().loc,
-            None,
-        ));
-        let rect = state.fullscreen_rect();
+        let transient: Vec<Window> = state
+            .space
+            .elements()
+            .rev()
+            .filter(|w| crate::focus::is_transient_child_of(w, &window))
+            .cloned()
+            .collect();
+        let focused = state.get_focused_window();
+        let mut cache = std::mem::take(&mut state.render_cache);
+        cache.begin_frame();
+        for child in transient {
+            if let Some(geo) = state.space.element_geometry(&child) {
+                elements.extend(window_elements(renderer, &child, geo.loc, None));
+                let (width, color) = border_style(state, &child, focused.as_ref());
+                if width > 0.0
+                    && let Some(b) = cache.border(
+                        BorderKey::Window(child),
+                        rect_outline(geo, width, color),
+                    )
+                {
+                    elements.push(b);
+                }
+            }
+        }
+        cache.end_frame();
+        state.render_cache = cache;
+
+        let rect = state.fullscreen_rect_for(&window);
+        elements.extend(window_elements(renderer, &window, rect.loc, None));
         let size = rect.size;
         let backdrop = &mut state.render_cache.backdrop;
         backdrop.update(size, [0.0, 0.0, 0.0, 1.0]);
@@ -1063,14 +1185,36 @@ pub fn frame_elements(
         ));
         return elements;
     }
-    let mut elements = layer_elements(renderer, output, &[Layer::Overlay, Layer::Top]);
-    if state.layout_mode == crate::state::LayoutMode::Tiling {
-        elements.extend(tiling_window_elements(renderer, state));
-        elements.extend(tiling_borders(state));
-    } else {
-        elements.extend(overlay_elements(state));
-        elements.extend(collect_physics_elements(renderer, state));
+    let mut elements = Vec::new();
+    for popup in &state.input_method_popups {
+        if !popup.alive() {
+            continue;
+        }
+        let loc = popup.location();
+        elements.extend(
+            render_elements_from_surface_tree(
+                renderer,
+                popup.wl_surface(),
+                loc.to_physical(1),
+                1.0,
+                1.0,
+                Kind::Unspecified,
+            )
+            .into_iter()
+            .map(CustomRenderElements::Surface),
+        );
     }
+    elements.extend(layer_elements(renderer, output, &[Layer::Overlay, Layer::Top]));
+    state.with_workspace(ws_idx, |state| {
+        if state.layout_mode == crate::state::LayoutMode::Tiling {
+            elements.extend(tiling_scene_elements(renderer, state, ws_idx));
+        } else {
+            let (front, back) = overlay_elements(state);
+            elements.extend(front);
+            elements.extend(collect_physics_elements(renderer, state));
+            elements.extend(back);
+        }
+    });
     elements.extend(layer_elements(
         renderer,
         output,
@@ -1083,11 +1227,9 @@ pub fn frame_elements(
 /// слои под полноэкранным окном.
 pub const HIDDEN_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Кадровые колбэки после отрисовки: окнам активного стола и слоям.
+/// Кадровые колбэки после отрисовки: окнам видимых столов и слоям.
 /// Окна скрытых столов колбэков не получают (как свёрнутые). Окна и слои под
-/// полноэкранным окном получают их раз в секунду: иначе Steam, браузер или
-/// Discord под игрой рисовали бы невидимые кадры на полной частоте и делили
-/// бы с ней GPU.
+/// полноэкранным окном на том же выходе получают их раз в секунду.
 pub fn send_frames<T: Into<std::time::Duration> + Copy>(state: &AppState, output: &Output, now: T) {
     if state.locked {
         if let Some(surface) = state.lock_surface_for(output) {
@@ -1101,16 +1243,21 @@ pub fn send_frames<T: Into<std::time::Duration> + Copy>(state: &AppState, output
         }
         return;
     }
-    let fullscreen = state
-        .fullscreen_window()
-        .filter(|_| state.fullscreen_rect() == state.output_geometry(output));
+    let ws_idx = state
+        .workspace_for_output(&output.name())
+        .unwrap_or(state.active_workspace);
+    let fullscreen = state.fullscreen_on_output(output);
     for window in state.space.elements() {
-        // Над полноэкранным окном видны только X11-меню и всплывашки (OR).
+        let is_or = is_override_redirect(window);
+        let on_output = fullscreen.as_ref() == Some(window)
+            || state.space.outputs_for_element(window).contains(output)
+            || (!is_or && state.workspace_of_window(window) == ws_idx);
+        if !on_output {
+            continue;
+        }
+        // Над полноэкранным окном видны только X11-меню/OR и транзиентные диалоги.
         let hidden = fullscreen.as_ref().is_some_and(|fs| {
-            fs != window
-                && !window
-                    .x11_surface()
-                    .is_some_and(|x| x.is_override_redirect())
+            fs != window && !is_or && !crate::focus::is_transient_child_of(window, fs)
         });
         if hidden {
             window.send_frame(output, now, Some(HIDDEN_FRAME_INTERVAL), |_, _| None);
@@ -1180,5 +1327,17 @@ mod tests {
         let (cx, cy) = comp.apply(1.0, 2.0);
         let (ex, ey) = xf.apply(6.0, 8.0);
         assert!((cx - ex).abs() < 1e-9 && (cy - ey).abs() < 1e-9);
+    }
+
+    #[test]
+    fn map_rect_from_origin_has_no_gaps_at_fractional_scale() {
+        let origin: Point<i32, Logical> = (1000, 0).into();
+        let left = Rectangle::new((1000, 0).into(), (768, 864).into());
+        let right = Rectangle::new((1768, 0).into(), (768, 864).into());
+        let a = map_rect_from_origin(left, 1.25, origin);
+        let b = map_rect_from_origin(right, 1.25, origin);
+        assert_eq!(a.loc.x, 0);
+        assert_eq!(a.loc.x + a.size.w, b.loc.x);
+        assert_eq!(b.loc.x + b.size.w, 1920);
     }
 }

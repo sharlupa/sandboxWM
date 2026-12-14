@@ -3,8 +3,27 @@ set -eu
 export XDG_CURRENT_DESKTOP=sandboxWM
 export XDG_SESSION_DESKTOP=sandboxWM
 export XDG_SESSION_TYPE=wayland
+
 # Display managers normally supply this. TTY users also get a session bus.
 if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
-    exec dbus-run-session -- sandboxWM "$@"
+    exec dbus-run-session -- "$0" "$@"
 fi
-exec sandboxWM "$@"
+
+started_graphical_session=0
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user import-environment XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_SESSION_TYPE || true
+    if systemctl --user start --no-block graphical-session.target >/dev/null 2>&1; then
+        started_graphical_session=1
+    fi
+fi
+
+set +e
+sandboxWM "$@"
+status=$?
+set -e
+
+if [ "$started_graphical_session" -eq 1 ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl --user stop --no-block graphical-session.target >/dev/null 2>&1 || true
+fi
+
+exit "$status"

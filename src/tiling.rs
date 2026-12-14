@@ -165,8 +165,8 @@ impl TileNode {
         }
     }
 
-    /// Resizes the target window by adjusting the nearest horizontal and vertical splits.
-    /// `dx` and `dy` are pixel deltas. `drag_left` and `drag_top` indicate which edges of the window are being dragged.
+    /// Returns `Some((needs_h, needs_v, changed))` where booleans indicate if horizontal/vertical drag
+    /// hasn't been consumed yet and whether any split ratio actually changed.
     pub fn resize_target(
         &mut self,
         target: &Window,
@@ -177,10 +177,9 @@ impl TileNode {
         area: Rectangle<i32, Logical>,
     ) -> bool {
         self.resize_target_impl(target, dx, dy, drag_left, drag_top, area)
-            .is_some()
+            .is_some_and(|(_, _, changed)| changed)
     }
 
-    /// Returns `Some((needs_h, needs_v))` where booleans indicate if a horizontal/vertical drag hasn't been consumed yet.
     fn resize_target_impl(
         &mut self,
         target: &Window,
@@ -189,16 +188,9 @@ impl TileNode {
         drag_left: bool,
         drag_top: bool,
         area: Rectangle<i32, Logical>,
-    ) -> Option<(bool, bool)> {
+    ) -> Option<(bool, bool, bool)> {
         match self {
-            TileNode::Leaf(w) => {
-                if w == target {
-                    // Reached the target. We now need to consume horizontal and vertical delta by traversing up.
-                    Some((true, true))
-                } else {
-                    None
-                }
-            }
+            TileNode::Leaf(w) => (w == target).then_some((true, true, false)),
             TileNode::Split {
                 dir,
                 ratio,
@@ -206,41 +198,49 @@ impl TileNode {
                 right,
             } => {
                 let (a, b) = split_rect(area, *dir, *ratio);
+                let aw = area.size.w.max(1) as f64;
+                let ah = area.size.h.max(1) as f64;
 
-                // Check if target is in the left child
-                if let Some((mut needs_h, mut needs_v)) =
+                if let Some((mut needs_h, mut needs_v, mut changed)) =
                     left.resize_target_impl(target, dx, dy, drag_left, drag_top, a)
                 {
                     if *dir == SplitDir::H && needs_h && !drag_left {
-                        // Dragging right edge of the target, and this split IS that right edge.
-                        let delta_ratio = dx / area.size.w as f64;
-                        *ratio = (*ratio + delta_ratio).clamp(0.05, 0.95);
-                        needs_h = false; // Consumed
+                        let next = (*ratio + dx / aw).clamp(0.05, 0.95);
+                        if (next - *ratio).abs() > 1e-6 && next.is_finite() {
+                            *ratio = next;
+                            changed = true;
+                        }
+                        needs_h = false;
                     } else if *dir == SplitDir::V && needs_v && !drag_top {
-                        // Dragging bottom edge of the target, and this split IS that bottom edge.
-                        let delta_ratio = dy / area.size.h as f64;
-                        *ratio = (*ratio + delta_ratio).clamp(0.05, 0.95);
-                        needs_v = false; // Consumed
+                        let next = (*ratio + dy / ah).clamp(0.05, 0.95);
+                        if (next - *ratio).abs() > 1e-6 && next.is_finite() {
+                            *ratio = next;
+                            changed = true;
+                        }
+                        needs_v = false;
                     }
-                    return Some((needs_h, needs_v));
+                    return Some((needs_h, needs_v, changed));
                 }
 
-                // Check if target is in the right child
-                if let Some((mut needs_h, mut needs_v)) =
+                if let Some((mut needs_h, mut needs_v, mut changed)) =
                     right.resize_target_impl(target, dx, dy, drag_left, drag_top, b)
                 {
                     if *dir == SplitDir::H && needs_h && drag_left {
-                        // Dragging left edge of the target, and this split IS that left edge.
-                        let delta_ratio = dx / area.size.w as f64;
-                        *ratio = (*ratio + delta_ratio).clamp(0.05, 0.95);
-                        needs_h = false; // Consumed
+                        let next = (*ratio + dx / aw).clamp(0.05, 0.95);
+                        if (next - *ratio).abs() > 1e-6 && next.is_finite() {
+                            *ratio = next;
+                            changed = true;
+                        }
+                        needs_h = false;
                     } else if *dir == SplitDir::V && needs_v && drag_top {
-                        // Dragging top edge of the target, and this split IS that top edge.
-                        let delta_ratio = dy / area.size.h as f64;
-                        *ratio = (*ratio + delta_ratio).clamp(0.05, 0.95);
-                        needs_v = false; // Consumed
+                        let next = (*ratio + dy / ah).clamp(0.05, 0.95);
+                        if (next - *ratio).abs() > 1e-6 && next.is_finite() {
+                            *ratio = next;
+                            changed = true;
+                        }
+                        needs_v = false;
                     }
-                    return Some((needs_h, needs_v));
+                    return Some((needs_h, needs_v, changed));
                 }
 
                 None
@@ -248,20 +248,83 @@ impl TileNode {
         }
     }
 
+    pub fn swap(&mut self, a: &Window, b: &Window) -> bool {
+        if a == b || !self.contains(a) || !self.contains(b) {
+            return false;
+        }
+        self.swap_walk(a, b);
+        true
+    }
+
+    fn swap_walk(&mut self, a: &Window, b: &Window) {
+        match self {
+            TileNode::Leaf(w) => {
+                if w == a {
+                    *w = b.clone();
+                } else if w == b {
+                    *w = a.clone();
+                }
+            }
+            TileNode::Split { left, right, .. } => {
+                left.swap_walk(a, b);
+                right.swap_walk(a, b);
+            }
+        }
+    }
+
+    /// Toggles the split direction of the parent container holding `target`.
+    pub fn toggle_split(&mut self, target: &Window) -> bool {
+        match self {
+            TileNode::Leaf(_) => false,
+            TileNode::Split {
+                dir, left, right, ..
+            } => {
+                let direct_child = matches!(&**left, TileNode::Leaf(w) if w == target)
+                    || matches!(&**right, TileNode::Leaf(w) if w == target);
+                if direct_child {
+                    *dir = match *dir {
+                        SplitDir::H => SplitDir::V,
+                        SplitDir::V => SplitDir::H,
+                    };
+                    return true;
+                }
+                if left.contains(target) {
+                    left.toggle_split(target)
+                } else if right.contains(target) {
+                    right.toggle_split(target)
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    pub fn equalize(&mut self) {
+        if let TileNode::Split {
+            ratio, left, right, ..
+        } = self
+        {
+            let lc = left.count() as f64;
+            let rc = right.count() as f64;
+            *ratio = (lc / (lc + rc).max(1.0)).clamp(0.1, 0.9);
+            left.equalize();
+            right.equalize();
+        }
+    }
+
     // ── Mutations ────────────────────────────────────────────────────────────
 
-    /// Insert `new_win` next to `focused` using the Dwindle algorithm.
-    /// `total` is the area of the whole tree so we can compute the focused cell's aspect ratio.
-    pub fn insert(
+    pub fn insert_with_ratio(
         self,
         focused: &Window,
         new_win: Window,
         total: Rectangle<i32, Logical>,
+        default_ratio: f64,
     ) -> TileNode {
+        let ratio = default_ratio.clamp(0.1, 0.9);
         match self {
             TileNode::Leaf(w) => {
                 if &w == focused {
-                    // Split this cell; direction chosen by aspect ratio
                     let dir = if total.size.w >= total.size.h {
                         SplitDir::H
                     } else {
@@ -269,7 +332,7 @@ impl TileNode {
                     };
                     TileNode::Split {
                         dir,
-                        ratio: 0.5,
+                        ratio,
                         left: Box::new(TileNode::Leaf(w)),
                         right: Box::new(TileNode::Leaf(new_win)),
                     }
@@ -279,36 +342,45 @@ impl TileNode {
             }
             TileNode::Split {
                 dir,
-                ratio,
+                ratio: cur_ratio,
                 left,
                 right,
             } => {
-                let (a, b) = split_rect(total, dir, ratio);
+                let (a, b) = split_rect(total, dir, cur_ratio);
                 if left.contains(focused) {
                     TileNode::Split {
                         dir,
-                        ratio,
-                        left: Box::new(left.insert(focused, new_win, a)),
+                        ratio: cur_ratio,
+                        left: Box::new(left.insert_with_ratio(focused, new_win, a, ratio)),
                         right,
                     }
                 } else if right.contains(focused) {
                     TileNode::Split {
                         dir,
-                        ratio,
+                        ratio: cur_ratio,
                         left,
-                        right: Box::new(right.insert(focused, new_win, b)),
+                        right: Box::new(right.insert_with_ratio(focused, new_win, b, ratio)),
                     }
                 } else {
-                    // Fallback: append to the rightmost leaf
                     TileNode::Split {
                         dir,
-                        ratio,
+                        ratio: cur_ratio,
                         left,
                         right: Box::new(right.append(new_win, b)),
                     }
                 }
             }
         }
+    }
+
+    /// Insert `new_win` next to `focused` using the Dwindle algorithm.
+    pub fn insert(
+        self,
+        focused: &Window,
+        new_win: Window,
+        total: Rectangle<i32, Logical>,
+    ) -> TileNode {
+        self.insert_with_ratio(focused, new_win, total, 0.5)
     }
 
     /// Append `new_win` to the rightmost leaf (fallback when focused is unknown).
@@ -446,5 +518,121 @@ mod tests {
         let (a, b) = split_rect(area, SplitDir::H, 0.5);
         assert_eq!(a.size.w + b.size.w, 101);
         assert_eq!(b.loc.x, a.loc.x + a.size.w);
+    }
+
+    #[test]
+    fn tile_tree_swap_toggle_split_equalize_and_nan_guard() {
+        use smithay::reexports::calloop::EventLoop;
+        use smithay::reexports::wayland_server::Display;
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+
+        fn send_req(stream: &mut UnixStream, obj: u32, opcode: u16, args: &[u8]) {
+            let len = (8 + args.len()) as u32;
+            stream.write_all(&obj.to_ne_bytes()).unwrap();
+            stream
+                .write_all(&((len << 16) | opcode as u32).to_ne_bytes())
+                .unwrap();
+            stream.write_all(args).unwrap();
+        }
+        fn pump(
+            display: &mut Display<crate::state::AppState>,
+            state: &mut crate::state::AppState,
+            stream: &mut UnixStream,
+        ) -> Vec<(u32, u16, Vec<u8>)> {
+            for _ in 0..3 {
+                display.dispatch_clients(state).unwrap();
+                display.flush_clients().unwrap();
+            }
+            let mut bytes = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => bytes.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            let mut out = Vec::new();
+            let mut at = 0;
+            while at + 8 <= bytes.len() {
+                let obj = u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
+                let hdr = u32::from_ne_bytes(bytes[at + 4..at + 8].try_into().unwrap());
+                let len = (hdr >> 16) as usize;
+                out.push((obj, hdr as u16, bytes[at + 8..at + len].to_vec()));
+                at += len;
+            }
+            out
+        }
+
+        let mut display = Display::<crate::state::AppState>::new().unwrap();
+        let event_loop = EventLoop::try_new().unwrap();
+        let mut state =
+            crate::state::AppState::new_for_backend(display.handle(), event_loop.handle(), false);
+        let (mut stream, server) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        display
+            .handle()
+            .insert_client(server, Arc::new(crate::state::ClientState::default()))
+            .unwrap();
+        send_req(&mut stream, 1, 1, &2u32.to_ne_bytes());
+        let events = pump(&mut display, &mut state, &mut stream);
+        for (iface, new_id, ver) in [
+            (&b"wl_compositor"[..], 3u32, 4u32),
+            (&b"xdg_wm_base"[..], 4u32, 1u32),
+        ] {
+            let name = events
+                .iter()
+                .filter(|(obj, op, _)| *obj == 2 && *op == 0)
+                .find_map(|(_, _, data)| {
+                    let name = u32::from_ne_bytes(data[..4].try_into().unwrap());
+                    let len = u32::from_ne_bytes(data[4..8].try_into().unwrap()) as usize;
+                    (&data[8..8 + len - 1] == iface).then_some(name)
+                })
+                .unwrap();
+            let mut args = Vec::from(name.to_ne_bytes());
+            args.extend_from_slice(&((iface.len() + 1) as u32).to_ne_bytes());
+            args.extend_from_slice(iface);
+            args.push(0);
+            while args.len() % 4 != 0 {
+                args.push(0);
+            }
+            args.extend_from_slice(&ver.to_ne_bytes());
+            args.extend_from_slice(&new_id.to_ne_bytes());
+            send_req(&mut stream, 2, 0, &args);
+        }
+        pump(&mut display, &mut state, &mut stream);
+
+        let mut make_win = |idx: u32| {
+            let surf = 5 + idx * 3;
+            let xdg = surf + 1;
+            let top = surf + 2;
+            send_req(&mut stream, 3, 0, &surf.to_ne_bytes());
+            let mut args = Vec::from(xdg.to_ne_bytes());
+            args.extend_from_slice(&surf.to_ne_bytes());
+            send_req(&mut stream, 4, 2, &args);
+            send_req(&mut stream, xdg, 1, &top.to_ne_bytes());
+            send_req(&mut stream, surf, 6, &[]);
+            pump(&mut display, &mut state, &mut stream);
+            state.space.elements().last().cloned().unwrap()
+        };
+
+        let w1 = make_win(0);
+        let w2 = make_win(1);
+        let area = Rectangle::new((0, 0).into(), (1000, 500).into());
+        let mut tree = TileNode::Leaf(w1.clone()).insert_with_ratio(&w1, w2.clone(), area, 0.7);
+        assert!(matches!(tree, TileNode::Split { dir: SplitDir::H, ratio, .. } if (ratio - 0.7).abs() < 1e-9));
+
+        assert!(tree.toggle_split(&w1));
+        assert!(matches!(tree, TileNode::Split { dir: SplitDir::V, .. }));
+
+        assert!(!tree.resize_target(&w1, f64::NAN, 0.0, false, false, area));
+        tree.equalize();
+        assert!(matches!(tree, TileNode::Split { ratio, .. } if (ratio - 0.5).abs() < 1e-9));
+
+        assert!(tree.swap(&w1, &w2));
+        assert_eq!(tree.windows(), vec![w2, w1]);
     }
 }

@@ -41,6 +41,15 @@ impl SeatHandler for AppState {
         };
         set_data_device_focus(&self.display_handle, seat, client.clone());
         set_primary_focus(&self.display_handle, seat, client);
+        {
+            use smithay::wayland::text_input::TextInputSeat;
+            let text_input = seat.text_input();
+            if text_input.focus().as_ref() != focused {
+                text_input.leave();
+                text_input.set_focus(focused.cloned());
+                text_input.enter();
+            }
+        }
         // Клавиатура ушла с игры — захват мыши снимается.
         self.release_constraint_on_focus_change(focused);
     }
@@ -61,6 +70,9 @@ impl SelectionHandler for AppState {
         source: Option<SelectionSource>,
         _seat: Seat<Self>,
     ) {
+        if self.locked {
+            return;
+        }
         if let Some(xwm) = self.xwm.as_mut() {
             if let Err(err) = xwm.new_selection(ty, source.map(|s| s.mime_types())) {
                 eprintln!("[clipboard] Wayland → X11: {err}");

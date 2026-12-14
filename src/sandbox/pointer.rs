@@ -57,7 +57,9 @@ impl AppState {
         }
         for window in self.space.elements().rev() {
             if Self::is_override_redirect(window) {
-                let geo = self.space.element_geometry(window)?;
+                let Some(geo) = self.space.element_geometry(window) else {
+                    continue;
+                };
                 let local =
                     Point::<f64, Logical>::from((sx - geo.loc.x as f64, sy - geo.loc.y as f64));
                 // Только реальная зона ввода: невидимые служебные OR-слои

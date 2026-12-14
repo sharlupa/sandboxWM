@@ -1,76 +1,158 @@
-//! Тайлинг: BSP-дерево ([`crate::tiling`]) → положения и размеры окон в Space.
+//! Per-monitor BSP tiling -> window positions and sizes in Space.
 
 use smithay::desktop::Window;
+use smithay::output::Output;
 use smithay::utils::{Logical, Point, Rectangle};
 use smithay::wayland::seat::WaylandFocus;
 
 use crate::state::{AppState, LayoutMode};
 
-/// Отступы тайлинга: между окнами и от краёв экрана.
 pub const GAPS_IN: i32 = 4;
 pub const GAPS_OUT: i32 = 8;
 
 impl AppState {
-    /// Область тайлинга: экран без панелей (layer-shell) и внешних отступов.
-    pub fn tiling_area(&self) -> Rectangle<i32, Logical> {
-        let usable = self.usable_area();
+    fn smart_gaps_for(&self, tree: Option<&crate::tiling::TileNode>) -> bool {
+        self.config.layout.smart_gaps && tree.is_some_and(|t| t.count() <= 1)
+    }
+
+    pub fn effective_gaps_for(&self, tree: Option<&crate::tiling::TileNode>) -> (i32, i32) {
+        if self.smart_gaps_for(tree) {
+            (0, 0)
+        } else {
+            (self.config.layout.gaps_in, self.config.layout.gaps_out)
+        }
+    }
+
+    pub fn effective_gaps(&self) -> (i32, i32) {
+        self.effective_gaps_for(self.tile_tree.as_ref())
+    }
+
+    pub fn tiling_area_for_output(&self, output: &Output) -> Rectangle<i32, Logical> {
+        let usable = self.usable_area_for_output(output);
+        let ws_idx = self
+            .workspace_for_output(&output.name())
+            .unwrap_or(self.active_workspace);
+        let tree = if ws_idx == self.active_workspace {
+            self.tile_tree.as_ref()
+        } else {
+            self.workspaces.get(ws_idx).and_then(|w| w.tile_tree.as_ref())
+        };
+        let (_, gaps_out) = self.effective_gaps_for(tree);
         Rectangle::new(
-            (usable.loc.x + GAPS_OUT, usable.loc.y + GAPS_OUT).into(),
+            (usable.loc.x + gaps_out, usable.loc.y + gaps_out).into(),
             (
-                (usable.size.w - GAPS_OUT * 2).max(1),
-                (usable.size.h - GAPS_OUT * 2).max(1),
+                (usable.size.w - gaps_out * 2).max(1),
+                (usable.size.h - gaps_out * 2).max(1),
             )
                 .into(),
         )
     }
 
-    /// Тайловый прямоугольник окна (как его расставит `recalculate_layout`).
+    pub fn tiling_area(&self) -> Rectangle<i32, Logical> {
+        if let Some(out) = self.focused_output() {
+            return self.tiling_area_for_output(&out);
+        }
+        let usable = self.usable_area();
+        let (_, gaps_out) = self.effective_gaps();
+        Rectangle::new(
+            (usable.loc.x + gaps_out, usable.loc.y + gaps_out).into(),
+            (
+                (usable.size.w - gaps_out * 2).max(1),
+                (usable.size.h - gaps_out * 2).max(1),
+            )
+                .into(),
+        )
+    }
+
+    /// Tiled rectangle of `window` inside its own workspace/output.
     pub fn tile_rect(&self, window: &Window) -> Option<Rectangle<i32, Logical>> {
-        if self.floating_windows.contains_key(window) {
+        if self.floating_windows.contains_key(window) || self.maximized_windows.contains_key(window)
+        {
             return None;
         }
+        let ws_idx = self.workspace_of_window(window);
+        let tree = if ws_idx == self.active_workspace {
+            self.tile_tree.as_ref()?
+        } else {
+            self.workspaces.get(ws_idx)?.tile_tree.as_ref()?
+        };
+        let area = self
+            .output_for_workspace(ws_idx)
+            .map(|o| self.tiling_area_for_output(&o))
+            .unwrap_or_else(|| self.tiling_area());
+        let (gaps_in, _) = self.effective_gaps_for(Some(tree));
         let mut rects = Vec::new();
-        self.tile_tree
-            .as_ref()?
-            .collect_output_rects(&self.tiling_areas(), GAPS_IN, &mut rects);
+        tree.collect_rects(area, gaps_in, &mut rects);
         rects.into_iter().find(|(w, _)| w == window).map(|(_, r)| r)
     }
 
-    /// BSP tiling layout calculation.
+    /// BSP tiling layout calculation across all visible workspaces/outputs.
     pub fn recalculate_layout(&mut self) {
+        if self.active_workspaces.is_empty() {
+            let area = self.tiling_area();
+            let ws_idx = self.active_workspace;
+            self.recalculate_layout_for_ws(ws_idx, area);
+            return;
+        }
+        let pairs: Vec<(Output, usize)> = self
+            .space
+            .outputs()
+            .filter_map(|o| {
+                self.active_workspaces
+                    .get(&o.name())
+                    .copied()
+                    .map(|ws| (o.clone(), ws))
+            })
+            .collect();
+        for (output, ws_idx) in pairs {
+            let area = self.tiling_area_for_output(&output);
+            self.with_workspace(ws_idx, |s| s.recalculate_layout_for_ws(ws_idx, area));
+        }
+    }
+
+    fn recalculate_layout_for_ws(&mut self, ws_idx: usize, area: Rectangle<i32, Logical>) {
         if self.layout_mode != LayoutMode::Tiling {
             return;
         }
-        self.place_floating_windows();
-        let Some(tree) = &self.tile_tree else {
-            return;
-        };
-        let mut rects = Vec::new();
-        tree.collect_output_rects(&self.tiling_areas(), GAPS_IN, &mut rects);
-        // map_element поднимает окно наверх стека — сохраняем порядок, чтобы
-        // перерасчёт не прятал X11-меню под окна и не терял поднятое окно.
-        let order: Vec<Window> = self.space.elements().cloned().collect();
-        let mut moved = false;
-        for (win, rect) in rects {
-            // Полноэкранное окно живёт вне тайлов.
-            if self.is_fullscreen(&win) {
-                continue;
+        self.place_floating_windows_for(ws_idx);
+        let max_wins: Vec<(Window, Rectangle<i32, Logical>)> = self
+            .maximized_windows
+            .iter()
+            .filter(|(w, _)| self.workspace_of_window(w) == ws_idx)
+            .map(|(w, r)| (w.clone(), *r))
+            .collect();
+        if let Some(tree) = self.tile_tree.clone() {
+            let (gaps_in, _) = self.effective_gaps_for(Some(&tree));
+            let mut rects = Vec::new();
+            tree.collect_rects(area, gaps_in, &mut rects);
+            let order: Vec<Window> = self.space.elements().cloned().collect();
+            let mut moved = false;
+            for (win, rect) in rects {
+                if self.is_fullscreen(&win) || self.maximized_windows.contains_key(&win) {
+                    continue;
+                }
+                moved |= self.apply_window_geometry(&win, rect);
             }
-            moved |= self.apply_window_geometry(&win, rect);
+            if moved {
+                for w in &order {
+                    self.space.raise_element(w, false);
+                }
+            }
         }
-        if moved {
-            for w in &order {
-                self.space.raise_element(w, false);
+        if !max_wins.is_empty() {
+            let usable = self
+                .output_for_workspace(ws_idx)
+                .map(|o| self.usable_area_for_output(&o))
+                .unwrap_or_else(|| self.usable_area());
+            for (win, _) in max_wins {
+                if !self.is_fullscreen(&win) {
+                    self.apply_window_geometry(&win, usable);
+                }
             }
         }
         self.place_fullscreen_window();
     }
 
-    /// Где поставить окно в тайле `rect`. Пока клиент не перерисовался в
-    /// новый размер, окно прижато к неподвижному краю тайла (ресайз за
-    /// левый/верхний край без рывков); как только размер совпал — ровно в
-    /// тайл. Раньше прижатое положение так и оставалось после коммита: окно,
-    /// занявшее место закрытого соседа слева, уезжало за правый край экрана.
     fn tile_location(&self, window: &Window, rect: Rectangle<i32, Logical>) -> Point<i32, Logical> {
         let current = window.geometry().size;
         let mut loc = rect.loc;
@@ -92,15 +174,16 @@ impl AppState {
         loc
     }
 
-    /// Коммит окна в тайлинге: после смены размера поставить его ровно в
-    /// свой тайл (см. [`Self::tile_location`]).
     pub(crate) fn reposition_tiled_window(&mut self, window: &Window) {
-        if self.layout_mode != LayoutMode::Tiling
-            || self.is_fullscreen(window)
+        if self.is_fullscreen(window)
             || window
                 .x11_surface()
                 .is_some_and(|x| x.is_override_redirect())
         {
+            return;
+        }
+        let ws_idx = self.workspace_of_window(window);
+        if self.with_workspace(ws_idx, |s| s.layout_mode != LayoutMode::Tiling) {
             return;
         }
         let Some(rect) = self.tile_rect(window) else {
@@ -124,18 +207,19 @@ impl AppState {
         self.needs_render = true;
     }
 
-    /// Ставит окно в прямоугольник тайла. Возвращает true, если окно
-    /// перемещалось в Space (порядок стека нужно восстановить).
     pub(crate) fn apply_window_geometry(
         &mut self,
         window: &Window,
         rect: Rectangle<i32, Logical>,
     ) -> bool {
         if !self.space.elements().any(|w| w == window) {
-            // Окно уже закрыто/размаплено — не возвращаем его в Space.
             return false;
         }
-        let loc = self.tile_location(window, rect);
+        let loc = if self.floating_windows.contains_key(window) {
+            rect.loc
+        } else {
+            self.tile_location(window, rect)
+        };
 
         let moved = self.space.element_location(window) != Some(loc);
         if moved {
@@ -145,9 +229,6 @@ impl AppState {
         if let Some(surface) = window.wl_surface() {
             self.update_surface_scale(&surface);
         }
-        // Ask the client to resize its surface — but only if the size actually
-        // changed. Sending a configure with the same size on every relayout used
-        // to trigger an O(N²) "configure storm".
         if let Some(toplevel) = window.toplevel() {
             let mut changed = false;
             toplevel.with_pending_state(|state| {
@@ -156,15 +237,15 @@ impl AppState {
                     changed = true;
                 }
             });
-            // Backpressure: only send a new configure if the client has
-            // already processed and committed the previous one.
-            if changed && !self.pending_configures.contains(window) {
+            if changed
+                && toplevel.is_initial_configure_sent()
+                && !self.pending_configures.contains(window)
+            {
                 toplevel.send_configure();
                 self.pending_configures.insert(window.clone());
             }
         }
 
-        // X11-окна (XWayland): размер/позиция задаются напрямую через configure.
         if let Some(x11) = window.x11_surface() {
             let target = Rectangle::new(loc, rect.size);
             if x11.geometry() != target {
@@ -172,5 +253,145 @@ impl AppState {
             }
         }
         moved
+    }
+
+    pub fn set_maximized(&mut self, window: &Window, maximize: bool) {
+        if self.is_fullscreen(window) {
+            return;
+        }
+        if maximize {
+            if !self.maximized_windows.contains_key(window) {
+                let restore = self
+                    .floating_windows
+                    .get(window)
+                    .copied()
+                    .or_else(|| self.space.element_geometry(window))
+                    .unwrap_or_else(|| Rectangle::new((0, 0).into(), (800, 600).into()));
+                self.maximized_windows.insert(window.clone(), restore);
+            }
+            if let Some(toplevel) = window.toplevel() {
+                toplevel.with_pending_state(|s| {
+                    s.states
+                        .set(smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State::Maximized);
+                });
+                if toplevel.is_initial_configure_sent() {
+                    toplevel.send_configure();
+                }
+            } else if let Some(x11) = window.x11_surface() {
+                let _ = x11.set_maximized(true);
+            }
+        } else {
+            if let Some(restore) = self.maximized_windows.remove(window)
+                && self.floating_windows.contains_key(window)
+            {
+                self.floating_windows.insert(window.clone(), restore);
+            }
+            if let Some(toplevel) = window.toplevel() {
+                toplevel.with_pending_state(|s| {
+                    s.states
+                        .unset(smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State::Maximized);
+                });
+                if toplevel.is_initial_configure_sent() {
+                    toplevel.send_configure();
+                }
+            } else if let Some(x11) = window.x11_surface() {
+                let _ = x11.set_maximized(false);
+            }
+        }
+        self.recalculate_layout();
+        self.sync_toplevel_protocols();
+        self.needs_render = true;
+    }
+
+    pub fn toggle_focused_split(&mut self) {
+        let Some(win) = self.get_focused_window() else {
+            return;
+        };
+        let ws_idx = self.workspace_of_window(&win);
+        let changed = self.with_workspace(ws_idx, |s| {
+            s.tile_tree.as_mut().is_some_and(|t| t.toggle_split(&win))
+        });
+        if changed {
+            self.recalculate_layout();
+            self.needs_render = true;
+        }
+    }
+
+    pub fn equalize_tiles(&mut self) {
+        let ws_idx = self.active_workspace;
+        if let Some(tree) = self.tile_tree.as_mut() {
+            tree.equalize();
+            self.recalculate_layout();
+            self.needs_render = true;
+        } else if let Some(tree) = self.workspaces.get_mut(ws_idx).and_then(|w| w.tile_tree.as_mut())
+        {
+            tree.equalize();
+            self.recalculate_layout();
+            self.needs_render = true;
+        }
+    }
+
+    pub fn move_focused_in_direction(&mut self, dx: f64, dy: f64) {
+        let Some(current) = self.get_focused_window() else {
+            return;
+        };
+        if self.floating_windows.contains_key(&current) {
+            if let Some(rect) = self.floating_windows.get_mut(&current) {
+                rect.loc.x += (dx * 40.0) as i32;
+                rect.loc.y += (dy * 40.0) as i32;
+                let r = *rect;
+                self.apply_window_geometry(&current, r);
+                self.needs_render = true;
+            }
+            return;
+        }
+        let Some(target) = self.neighbor_in_direction(&current, dx, dy) else {
+            return;
+        };
+        let ws_cur = self.workspace_of_window(&current);
+        let ws_tgt = self.workspace_of_window(&target);
+        if ws_cur == ws_tgt {
+            let swapped = self.with_workspace(ws_cur, |s| {
+                s.tile_tree
+                    .as_mut()
+                    .is_some_and(|t| t.swap(&current, &target))
+            });
+            if swapped {
+                self.recalculate_layout();
+                self.queue_pointer_refresh();
+                self.needs_render = true;
+            }
+        } else {
+            self.move_window_to_workspace(&current, ws_tgt);
+        }
+    }
+
+    pub fn resize_focused_in_direction(&mut self, dx: f64, dy: f64) {
+        let Some(current) = self.get_focused_window() else {
+            return;
+        };
+        let step = 40.0;
+        if let Some(mut rect) = self.floating_windows.get(&current).copied() {
+            rect.size.w = (rect.size.w + (dx * step) as i32).max(64);
+            rect.size.h = (rect.size.h + (dy * step) as i32).max(64);
+            self.floating_windows.insert(current.clone(), rect);
+            self.apply_window_geometry(&current, rect);
+            self.needs_render = true;
+            return;
+        }
+        let ws_idx = self.workspace_of_window(&current);
+        let area = self
+            .output_for_workspace(ws_idx)
+            .map(|o| self.tiling_area_for_output(&o))
+            .unwrap_or_else(|| self.tiling_area());
+        let changed = self.with_workspace(ws_idx, |s| {
+            s.tile_tree
+                .as_mut()
+                .is_some_and(|t| t.resize_target(&current, dx * step, dy * step, false, false, area))
+        });
+        if changed {
+            self.recalculate_layout();
+            self.needs_render = true;
+        }
     }
 }

@@ -231,6 +231,19 @@ impl MeshElement {
                 .copied()
                 .collect();
         }
+        let finite_vert = |i: u16| {
+            let p = positions[i as usize];
+            let uv = texcoords[i as usize];
+            p[0].is_finite() && p[1].is_finite() && uv[0].is_finite() && uv[1].is_finite()
+        };
+        if !indices.iter().all(|&i| finite_vert(i)) {
+            indices = indices
+                .chunks_exact(3)
+                .filter(|t| t.iter().all(|&i| finite_vert(i)))
+                .flatten()
+                .copied()
+                .collect();
+        }
         let geometry = Self::bounding_box(&positions, &indices);
         let alpha = if alpha.is_finite() {
             alpha.clamp(0.0, 1.0)
@@ -577,10 +590,10 @@ fn scissor_for(
         min = [min[0].min(fx), min[1].min(fy)];
         max = [max[0].max(fx), max[1].max(fy)];
     }
-    let mut bx0 = min[0].round() as i32;
-    let mut by0 = min[1].round() as i32;
-    let mut bx1 = max[0].round() as i32;
-    let mut by1 = max[1].round() as i32;
+    let mut bx0 = min[0].floor() as i32;
+    let mut by0 = min[1].floor() as i32;
+    let mut bx1 = max[0].ceil() as i32;
+    let mut by1 = max[1].ceil() as i32;
     if let Some([cx, cy, cw, ch]) = clip {
         bx0 = bx0.max(cx);
         by0 = by0.max(cy);
@@ -611,8 +624,11 @@ impl Element for MeshElement {
     fn damage_since(
         &self,
         scale: Scale<f64>,
-        _commit: Option<CommitCounter>,
+        commit: Option<CommitCounter>,
     ) -> DamageSet<i32, Physical> {
+        if commit == Some(self.commit) {
+            return DamageSet::default();
+        }
         // Как у PhysicsElement: всегда вся геометрия (желе может шевелиться
         // внутри того же bbox) плюс прошлые bbox'ы для buffer age. Rect'ы —
         // относительно geometry().loc.

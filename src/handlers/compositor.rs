@@ -23,7 +23,11 @@ impl CompositorHandler for AppState {
         if let Some(data) = client.get_data::<smithay::xwayland::XWaylandClientData>() {
             return &data.compositor_state;
         }
-        &client.get_data::<ClientState>().unwrap().compositor_state
+        if let Some(data) = client.get_data::<ClientState>() {
+            return &data.compositor_state;
+        }
+        static FALLBACK: std::sync::OnceLock<CompositorClientState> = std::sync::OnceLock::new();
+        FALLBACK.get_or_init(CompositorClientState::default)
     }
     fn new_surface(&mut self, surface: &WlSurface) {
         super::sync::wait_for_buffers(surface);
@@ -56,9 +60,10 @@ impl CompositorHandler for AppState {
         // т.к. мигание курсора терминала триггерит commit). Тайловые позиции
         // выставляются в new_toplevel / remove_window_common и отложенной
         // раскладкой (layout_dirty).
+        let root = crate::input::constraints::root_surface(surface);
         let mut found = None;
         for window in self.space.elements() {
-            if window.wl_surface().as_ref().map(|s| s.as_ref()) == Some(surface) {
+            if window.wl_surface().as_deref() == Some(&root) {
                 found = Some(window.clone());
                 break;
             }
@@ -67,7 +72,7 @@ impl CompositorHandler for AppState {
             // Окно скрытого рабочего стола: на экране его нет, но ответ на
             // configure засчитываем, иначе после возврата ему не уйдёт новый.
             if let Some(window) =
-                self.find_hidden_window(|w| w.wl_surface().as_deref() == Some(surface))
+                self.find_hidden_window(|w| w.wl_surface().as_deref() == Some(&root))
             {
                 window.on_commit();
                 self.pending_configures.remove(&window);
@@ -77,8 +82,47 @@ impl CompositorHandler for AppState {
         if let Some(window) = found {
             let bbox = window.bbox();
             window.on_commit();
-            if window.bbox().size.w > 0 && window.bbox().size.h > 0 {
+            let has_buffer = window.bbox().size.w > 0 && window.bbox().size.h > 0;
+            if has_buffer {
                 self.detect_floating(&window);
+            } else if window
+                .toplevel()
+                .is_some_and(|t| !t.is_initial_configure_sent())
+            {
+                // Run pre-buffer floating/rule detection so the very first configure
+                // carries the final floating or tiled size.
+                self.detect_floating(&window);
+                if !self.floating_windows.contains_key(&window) {
+                    // Re-check once buffer/min_size/title arrives on buffer commit.
+                    self.floating_checked.remove(&window);
+                }
+            }
+            if let Some(toplevel) = window.toplevel()
+                && !toplevel.is_initial_configure_sent()
+            {
+                let is_focused = self.get_focused_window().as_ref() == Some(&window);
+                let out = self.window_output(&window);
+                let bounds = out
+                    .as_ref()
+                    .map(|o| self.usable_area_for_output(o).size)
+                    .unwrap_or_else(|| self.usable_area().size);
+                toplevel.with_pending_state(|s| {
+                    s.bounds = Some(bounds);
+                    s.decoration_mode = Some(
+                        smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode::ServerSide,
+                    );
+                    if is_focused {
+                        s.states.set(
+                            smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State::Activated,
+                        );
+                    } else {
+                        s.states.unset(
+                            smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State::Activated,
+                        );
+                    }
+                });
+                toplevel.send_configure();
+                self.pending_configures.insert(window.clone());
             }
             // Окно впервые отрисовалось или сменило размер — под курсором
             // теперь, может быть, оно. Полноэкранное окно (игра) получает
@@ -117,23 +161,27 @@ impl CompositorHandler for AppState {
                 .map_or(false, |x| x.is_override_redirect());
             let size = window.geometry().size;
             if !is_or && size.w > 1 && size.h > 1 {
-                if self.pieces_of(&window).next().is_none() {
-                    // Первый настоящий буфер: в физике окно получает тело
-                    // (или сохранённое место из сессии); в тайлинге —
-                    // только сохранённое место на будущее.
-                    if self.layout_mode == LayoutMode::Physics && self.transition.is_none() {
-                        self.physics_spawn_window(&window);
-                    } else if self.restorer.is_some() {
-                        self.restore_window_for_later(&window);
+                let win_ws = self.workspace_of_window(&window);
+                self.with_workspace(win_ws, |s| {
+                    if s.pieces_of(&window).next().is_none() {
+                        // Первый настоящий буфер: в физике окно получает тело
+                        // (или сохранённое место из сессии); в тайлинге —
+                        // только сохранённое место на будущее.
+                        if s.layout_mode == LayoutMode::Physics && s.transition.is_none() {
+                            s.physics_spawn_window(&window);
+                        } else if s.restorer.is_some() {
+                            s.restore_window_for_later(&window);
+                        }
+                    } else {
+                        // Клиент сменил размер — коллайдер следует за окном.
+                        s.physics_window_resized(&window);
                     }
-                } else {
-                    // Клиент сменил размер — коллайдер следует за окном.
-                    self.physics_window_resized(&window);
-                }
+                });
             }
 
             // During active resize: do NOT call apply_window_geometry or
             // recalculate_layout here (commit → configure → commit loop).
+            self.sync_toplevel_protocols();
         }
 
         // Новый буфер — экран нужно перерисовать.
