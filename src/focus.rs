@@ -17,14 +17,28 @@ use crate::state::AppState;
 #[derive(Debug, Clone)]
 pub enum KeyboardFocusTarget {
     Wayland(WlSurface),
-    X11 { x11: X11Surface, surface: WlSurface },
+    X11 {
+        x11: X11Surface,
+        surface: Option<WlSurface>,
+    },
 }
 
 impl PartialEq for KeyboardFocusTarget {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Wayland(a), Self::Wayland(b)) => a == b,
-            (Self::X11 { x11: a, .. }, Self::X11 { x11: b, .. }) => a == b,
+            // Compare surface presence too so `surface_associated` transitions
+            // focus from X11-only (SetInputFocus/WM_TAKE_FOCUS) to X11 + wl_keyboard.enter.
+            (
+                Self::X11 {
+                    x11: a,
+                    surface: sa,
+                },
+                Self::X11 {
+                    x11: b,
+                    surface: sb,
+                },
+            ) => a == b && sa.is_some() == sb.is_some(),
             _ => false,
         }
     }
@@ -33,9 +47,12 @@ impl PartialEq for KeyboardFocusTarget {
 impl KeyboardFocusTarget {
     pub fn for_window(window: &Window) -> Option<Self> {
         match window.x11_surface() {
-            Some(x11) => x11.wl_surface().map(|surface| Self::X11 {
+            // Immediately focus X11 windows even before wl_surface is associated:
+            // Wine/Proton/Unity games require X11 SetInputFocus / WM_TAKE_FOCUS
+            // right on MapWindow, otherwise Unity pauses at frame 1 (runInBackground=false).
+            Some(x11) => Some(Self::X11 {
                 x11: x11.clone(),
-                surface,
+                surface: x11.wl_surface(),
             }),
             None => window.wl_surface().map(|s| Self::Wayland(s.into_owned())),
         }
@@ -69,7 +86,9 @@ impl From<KeyboardFocusTarget> for WlSurface {
     fn from(target: KeyboardFocusTarget) -> Self {
         match target {
             KeyboardFocusTarget::Wayland(surface) => surface,
-            KeyboardFocusTarget::X11 { surface, .. } => surface,
+            KeyboardFocusTarget::X11 { x11, surface } => surface
+                .or_else(|| x11.wl_surface())
+                .expect("X11 focus target converted to WlSurface before surface_associated"),
         }
     }
 }
@@ -87,7 +106,10 @@ impl WaylandFocus for KeyboardFocusTarget {
     fn wl_surface(&self) -> Option<Cow<'_, WlSurface>> {
         match self {
             Self::Wayland(surface) => Some(Cow::Borrowed(surface)),
-            Self::X11 { surface, .. } => Some(Cow::Borrowed(surface)),
+            Self::X11 { x11, surface } => surface
+                .as_ref()
+                .map(Cow::Borrowed)
+                .or_else(|| x11.wl_surface().map(Cow::Owned)),
         }
     }
 }
@@ -220,10 +242,17 @@ impl AppState {
             }
         }
 
+        // Check actual keyboard focus AND whether wl_surface association matches,
+        // so `surface_associated` still completes `wl_keyboard.enter` handoff.
         let already_focused = self
-            .get_focused_window()
-            .as_ref()
-            .is_some_and(|focused| focused == window);
+            .seat
+            .get_keyboard()
+            .and_then(|k| k.current_focus())
+            .is_some_and(|focused| {
+                focused.is_window(window)
+                    && (window.x11_surface().is_none()
+                        || matches!(&focused, KeyboardFocusTarget::X11 { surface, .. } if surface.is_some() == window.wl_surface().is_some()))
+            });
 
         self.space.raise_element(window, true);
         if self.layout_mode == crate::state::LayoutMode::Tiling && self.fullscreen.is_none() {
@@ -284,7 +313,10 @@ impl AppState {
         }
 
         if let Some(target) = crate::focus::KeyboardFocusTarget::for_window(window) {
-            self.pending_x11_focus = None;
+            self.pending_x11_focus = match &target {
+                KeyboardFocusTarget::X11 { x11, surface: None } => Some(x11.clone()),
+                _ => None,
+            };
             if let Some(kbd) = self.seat.get_keyboard() {
                 kbd.set_focus(self, Some(target), serial);
             }

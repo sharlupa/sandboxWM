@@ -304,7 +304,12 @@ impl WindowPhysics {
         let cfg = config.physics.clone();
         let mut world = PhysicsWorld::new();
         world.gravity = Vector::new(0.0, cfg.gravity_y);
-        world.integration_parameters.dt = cfg.physics_dt.clamp(1.0 / 480.0, 1.0 / 20.0);
+        let dt = if cfg.physics_dt.is_finite() {
+            cfg.physics_dt.clamp(1.0 / 480.0, 1.0 / 20.0)
+        } else {
+            1.0 / 120.0
+        };
+        world.integration_parameters.dt = dt;
         // Пиксельный масштаб и усиленный solver уменьшают взаимное проникновение.
         world.integration_parameters.length_unit = 100.0;
         world.integration_parameters.num_solver_iterations = 12;
@@ -361,8 +366,11 @@ impl WindowPhysics {
         self.gravity_modes = config.gravity_modes.clone();
         self.materials = config.materials.clone();
         self.joints_cfg = config.joints.clone();
-        self.world.integration_parameters.dt =
-            self.cfg.physics_dt.clamp(1.0 / 480.0, 1.0 / 20.0);
+        self.world.integration_parameters.dt = if self.cfg.physics_dt.is_finite() {
+            self.cfg.physics_dt.clamp(1.0 / 480.0, 1.0 / 20.0)
+        } else {
+            1.0 / 120.0
+        };
         self.world.gravity = if self.zero_gravity {
             Vector::new(0.0, self.gravity_modes.weightless_gravity_y)
         } else {
@@ -602,6 +610,13 @@ impl WindowPhysics {
         weight: f32,
         lock_rotation: bool,
     ) -> u32 {
+        let center = Vector::new(
+            if center.x.is_finite() { center.x } else { 0.0 },
+            if center.y.is_finite() { center.y } else { 0.0 },
+        );
+        let angle = if angle.is_finite() { angle } else { 0.0 };
+        let w = if w.is_finite() && w > 0.0 { w } else { 64.0 };
+        let h = if h.is_finite() && h > 0.0 { h } else { 64.0 };
         let id = self.alloc_id();
         let mut builder = RigidBodyBuilder::dynamic()
             .translation(center)

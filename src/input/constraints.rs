@@ -83,7 +83,13 @@ pub fn describe(ptr: &PointerHandle<AppState>) -> String {
 /// Корень дерева поверхностей (подповерхность → её окно).
 pub fn root_surface(surface: &WlSurface) -> WlSurface {
     let mut root = surface.clone();
-    while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
+    for _ in 0..64 {
+        let Some(parent) = smithay::wayland::compositor::get_parent(&root) else {
+            break;
+        };
+        if parent == root {
+            break;
+        }
         root = parent;
     }
     root

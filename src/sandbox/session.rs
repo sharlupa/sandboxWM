@@ -356,8 +356,9 @@ impl AppState {
         }
         self.relaunch_deadline = None;
         let display = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
+        let xdisplay = self.xdisplay;
         for (argv, cwd) in std::mem::take(&mut self.pending_relaunch) {
-            match crate::session::spawn(&argv, cwd.as_deref(), &display) {
+            match crate::session::spawn(&argv, cwd.as_deref(), &display, xdisplay) {
                 Ok(child) => self.children.push(child),
                 Err(e) => eprintln!("[session] не удалось запустить {argv:?}: {e}"),
             }

@@ -30,4 +30,5 @@ pkgs.mkShell {
   buildInputs = runtimeLibs;
 
   LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath runtimeLibs;
+  RUSTFLAGS = "-C link-arg=-Wl,-rpath,${pkgs.lib.makeLibraryPath runtimeLibs}";
 }

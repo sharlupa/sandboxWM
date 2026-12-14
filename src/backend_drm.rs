@@ -59,6 +59,7 @@ struct DesktopBackend {
     gbm: GbmDevice<DrmDeviceFd>,
     drm: DrmDevice,
     node: Option<DrmNode>,
+    allow_primary_scanout: bool,
 }
 
 fn pick_mode(modes: &[DrmMode], requested: &str) -> Option<DrmMode> {
@@ -264,6 +265,7 @@ impl DesktopBackend {
                         mode,
                         dirty: true,
                         powered: true,
+                        allow_primary_scanout: self.allow_primary_scanout,
                         confirmed_lock_generation: 0,
                         cursor_renderer,
                         last_cursor_pos: None,
@@ -409,16 +411,26 @@ impl DesktopBackend {
                 }
             }
         }
-        if !state.locked {
-            let visible_ws: Vec<usize> = if state.active_workspaces.is_empty() {
-                vec![state.active_workspace]
-            } else {
-                state.active_workspaces.values().copied().collect()
-            };
-            let prev_tick = state.last_physics_tick;
-            for ws_idx in visible_ws {
-                state.last_physics_tick = prev_tick;
-                state.with_workspace(ws_idx, |s| s.step_physics());
+        if !state.locked && !state.session_paused {
+            // Throttle physics steps so rapid client_fd wakeups cannot spin
+            // Rapier + sync_space_positions() at thousands of Hz between frames.
+            let min_step = self.min_frame_interval().min(Duration::from_millis(8)) / 2;
+            let should_step = state
+                .last_physics_tick
+                .map_or(true, |t| t.elapsed() >= min_step);
+            if should_step {
+                let mut visible_ws: Vec<usize> = if state.active_workspaces.is_empty() {
+                    vec![state.active_workspace]
+                } else {
+                    state.active_workspaces.values().copied().collect()
+                };
+                visible_ws.sort_unstable();
+                visible_ws.dedup();
+                let prev_tick = state.last_physics_tick;
+                for ws_idx in visible_ws {
+                    state.last_physics_tick = prev_tick;
+                    state.with_workspace(ws_idx, |s| s.step_physics());
+                }
             }
         }
         if state.layout_dirty {
@@ -513,12 +525,29 @@ pub fn run_tty(
             .create_global_with_default_feedback::<AppState>(&state.display_handle, &feedback),
     );
     let drm_device_id = drm.device_id();
+    let driver_name = smithay::reexports::drm::Device::get_driver(&drm)
+        .map(|d| d.name().to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let force_scanout = std::env::var_os("SANDBOXWM_DIRECT_SCANOUT").is_some_and(|v| v != "0");
+    let no_scanout = std::env::var_os("SANDBOXWM_NO_SCANOUT").is_some_and(|v| v != "0");
+    // On nouveau/NVK, ALLOW_PRIMARY_PLANE_SCANOUT_ANY frequently produces black
+    // frames for fullscreen Vulkan/DXVK dmabufs; default to GLES compositing on
+    // nouveau unless SANDBOXWM_DIRECT_SCANOUT=1 is explicitly set.
+    let allow_primary_scanout = if no_scanout {
+        false
+    } else if force_scanout {
+        true
+    } else {
+        !driver_name.eq_ignore_ascii_case("nouveau")
+    };
+    println!("[DRM] driver={driver_name:?} direct_scanout={allow_primary_scanout}");
     let backend = Rc::new(RefCell::new(DesktopBackend {
         outputs: HashMap::new(),
         renderer: Rc::new(RefCell::new(renderer)),
         gbm,
         drm,
         node: DrmNode::from_path(&gpu).ok(),
+        allow_primary_scanout,
     }));
     backend.borrow_mut().reconfigure(state)?;
     let mut input = smithay::reexports::input::Libinput::new_with_udev(
@@ -571,12 +600,21 @@ pub fn run_tty(
                 state.intercepted_keys.clear();
                 state.forwarded_buttons.clear();
                 state.pointer_on_layer = false;
+                for frame in backend.outputs.values_mut() {
+                    frame.pending_since = None;
+                    frame.pending_lock_generation = None;
+                    frame.dirty = false;
+                }
                 input_session.suspend();
                 backend.drm.pause();
             }
             SessionEvent::ActivateSession => {
-                let _ = input_session.resume();
-                let _ = backend.drm.activate(false);
+                if let Err(err) = input_session.resume() {
+                    eprintln!("[DRM] libinput resume failed: {err:?}");
+                }
+                if let Err(err) = backend.drm.activate(false) {
+                    eprintln!("[DRM] drm activate failed: {err:?}");
+                }
                 for frame in backend.outputs.values_mut() {
                     let _ = frame.compositor.borrow_mut().reset_state();
                     frame.pending_since = None;
@@ -590,17 +628,34 @@ pub fn run_tty(
         }
     })?;
     let vb_backend = backend.clone();
-    handle.insert_source(drm_notifier, move |event, _, state| match event {
+    handle.insert_source(drm_notifier, move |event, metadata, state| match event {
         DrmEvent::VBlank(crtc) => {
             let mut backend = vb_backend.borrow_mut();
-            let now = state.clock.now();
+            let (now, hw_seq) = match metadata.take() {
+                Some(meta) => {
+                    let tp = match meta.time {
+                        smithay::backend::drm::DrmEventTime::Monotonic(d) if !d.is_zero() => {
+                            d.into()
+                        }
+                        _ => state.clock.now(),
+                    };
+                    let seq = if meta.sequence > 0 {
+                        Some(meta.sequence as u64)
+                    } else {
+                        None
+                    };
+                    (tp, seq)
+                }
+                None => (state.clock.now(), None),
+            };
             if let Some(frame) = backend.outputs.values_mut().find(|f| f.crtc == crtc) {
+                let seq = hw_seq.unwrap_or(frame.vblank_seq);
                 if let Ok(Some(mut feedback)) = frame.compositor.borrow_mut().frame_submitted() {
                     use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind;
                     feedback.presented(
                         now,
                         smithay::wayland::presentation::Refresh::fixed(frame.frame_interval),
-                        frame.vblank_seq,
+                        seq,
                         Kind::Vsync | Kind::HwClock | Kind::HwCompletion,
                     );
                     if let Some(generation) = frame.pending_lock_generation.take() {
@@ -608,7 +663,7 @@ pub fn run_tty(
                         state.lock_frame_presented(&frame.output, generation);
                     }
                 }
-                frame.vblank_seq = frame.vblank_seq.wrapping_add(1);
+                frame.vblank_seq = seq.wrapping_add(1);
                 frame.pending_since = None;
                 if let Some(stats) = frame.stats.as_mut() {
                     stats.vblank(Instant::now());
@@ -620,6 +675,8 @@ pub fn run_tty(
             eprintln!("[DRM] event error: {err}");
             let mut backend = vb_backend.borrow_mut();
             for frame in backend.outputs.values_mut() {
+                let _ = frame.compositor.borrow_mut().frame_submitted();
+                let _ = frame.compositor.borrow_mut().reset_state();
                 frame.pending_since = None;
                 frame.pending_lock_generation = None;
                 frame.dirty = true;
@@ -651,32 +708,38 @@ pub fn run_tty(
             smithay::reexports::calloop::timer::TimeoutAction::ToDuration(next)
         },
     )?;
+    let watchdog = MainLoopWatchdog::spawn();
     while state.running {
-        let active = state.physics_animating()
-            || state.needs_render
-            || state.outputs_dirty
-            || state.layout_dirty
-            || backend.borrow().any_active(state);
+        watchdog.heartbeat();
+        let active = !state.session_paused
+            && (state.physics_animating()
+                || state.needs_render
+                || state.outputs_dirty
+                || state.layout_dirty
+                || backend.borrow().any_active(state));
         let timeout = if active {
             backend.borrow().min_frame_interval()
         } else {
             Duration::from_millis(500)
         };
         event_loop.dispatch(timeout, state)?;
+        watchdog.heartbeat();
         display.dispatch_clients(state)?;
         state.flush_pointer_refresh();
         state.maintenance();
         state.start_programs();
-        if state.needs_render
-            || state.outputs_dirty
-            || state.layout_dirty
-            || state.physics_animating()
-            || backend.borrow().any_active(state)
+        if !state.session_paused
+            && (state.needs_render
+                || state.outputs_dirty
+                || state.layout_dirty
+                || state.physics_animating()
+                || backend.borrow().any_active(state))
         {
             backend.borrow_mut().render(state);
         }
         display.flush_clients()?;
     }
+    drop(watchdog);
     state.save_session();
     state.snapshots.clear();
     state.render_cache = Default::default();
@@ -714,6 +777,7 @@ struct OutputFrames {
     mode: smithay::reexports::drm::control::Mode,
     dirty: bool,
     powered: bool,
+    allow_primary_scanout: bool,
     confirmed_lock_generation: u64,
     compositor: Rc<RefCell<GbmDrmCompositor>>,
     output: Output,
@@ -790,15 +854,19 @@ impl OutputFrames {
     /// прошлого кадра.
     fn render_if_needed(&mut self, state: &mut AppState) {
         if !self.powered {
+            state.needs_render = false;
             return;
         }
         if let Some(since) = self.pending_since {
             // vblank потерялся (выход выключен, флип не удался) — не ждём
-            // его вечно.
+            // его вечно. ВАЖНО: нужно вызвать `frame_submitted()`, иначе
+            // внутри `DrmCompositor` останется `pending_frame = Some(...)`,
+            // и все последующие `queue_frame` перестанут вызывать `submit()`.
             let timeout = self.frame_interval.max(Duration::from_millis(16)) * 4;
             if since.elapsed() < timeout {
                 return;
             }
+            let _ = self.compositor.borrow_mut().frame_submitted();
             self.pending_since = None;
             self.pending_lock_generation = None;
             state.needs_render = true;
@@ -844,6 +912,7 @@ impl OutputFrames {
             pending_since,
             pending_lock_generation,
             confirmed_lock_generation,
+            allow_primary_scanout,
             stats,
             ..
         } = self;
@@ -906,13 +975,18 @@ impl OutputFrames {
 
         let mut comp = compositor.borrow_mut();
         let frame_flags = if state.fullscreen_on_output(output).is_some() {
-            // Полноэкранное окно: его буфер — прямо на основную плоскость при
-            // любом формате swapchain (игры отдают XR24, swapchain — с
-            // альфой). Без overlay-плоскостей: на них дисплей сам смешивает
-            // альфу буфера с тем, что под ним, а у игр в альфе мусор.
-            FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT
-                | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY
-                | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+            if *allow_primary_scanout {
+                // Полноэкранное окно: его буфер — прямо на основную плоскость при
+                // любом формате swapchain (игры отдают XR24, swapchain — с
+                // альфой). Без overlay-плоскостей: на них дисплей сам смешивает
+                // альфу буфера с тем, что под ним, а у игр в альфе мусор.
+                FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT
+                    | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY
+                    | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+            } else {
+                // Безопасный GLES-композитинг (nouveau/NVK или после сбоя scanout).
+                FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+            }
         } else if ws_mode == crate::state::LayoutMode::Physics {
             // Без primary/overlay scanout: иначе DRM кладёт неповёрнутый буфер
             // на плоскость рядом с GLES-поворотом → «копия» окна на кадр.
@@ -928,18 +1002,51 @@ impl OutputFrames {
         match comp.render_frame::<_, _>(renderer, &elements, state.background_color(), frame_flags)
         {
             Ok(result) => {
-                let scanout = matches!(
+                let mut scanout = matches!(
                     result.primary_element,
                     smithay::backend::drm::compositor::PrimaryPlaneElement::Element(_)
                 );
                 let mut lock_queued = false;
+                state.space.refresh();
                 let feedback = state.take_presentation_feedback(output, &result.states);
-                if !result.is_empty && comp.queue_frame(feedback).is_ok() {
-                    *pending_since = Some(Instant::now());
-                    *pending_lock_generation = state.locked.then_some(state.lock_generation);
-                    lock_queued = true;
-                    if let Some(stats) = stats.as_mut() {
-                        stats.frame(scanout, started.elapsed(), elements.len());
+                if !result.is_empty {
+                    match comp.queue_frame(feedback) {
+                        Ok(()) => {
+                            *pending_since = Some(Instant::now());
+                            *pending_lock_generation = state.locked.then_some(state.lock_generation);
+                            lock_queued = true;
+                            if let Some(stats) = stats.as_mut() {
+                                stats.frame(scanout, started.elapsed(), elements.len());
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("[DRM] queue_frame failed (scanout={scanout}): {err:?}");
+                            if scanout {
+                                // Direct primary scanout failed: disable it and retry via GLES.
+                                *allow_primary_scanout = false;
+                                scanout = false;
+                                comp.reset_buffer_ages();
+                                if let Ok(retry) = comp.render_frame::<_, _>(
+                                    renderer,
+                                    &elements,
+                                    state.background_color(),
+                                    FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT,
+                                ) {
+                                    let fb = state.take_presentation_feedback(output, &retry.states);
+                                    if !retry.is_empty && comp.queue_frame(fb).is_ok() {
+                                        *pending_since = Some(Instant::now());
+                                        *pending_lock_generation =
+                                            state.locked.then_some(state.lock_generation);
+                                        lock_queued = true;
+                                        if let Some(stats) = stats.as_mut() {
+                                            stats.frame(scanout, started.elapsed(), elements.len());
+                                        }
+                                    }
+                                }
+                            } else if awaiting_lock {
+                                comp.reset_buffer_ages();
+                            }
+                        }
                     }
                 } else if awaiting_lock {
                     // Lock confirmation still pending on this output: force damage retry.
@@ -955,7 +1062,97 @@ impl OutputFrames {
                     state.needs_render = false;
                 }
             }
-            Err(e) => eprintln!("[DRM] ошибка рендера: {e:?}"),
+            Err(e) => {
+                eprintln!("[DRM] ошибка рендера: {e:?}");
+                // Clear dirty so a persistent render error does not spin at 100% CPU.
+                state.needs_render = false;
+            }
+        }
+    }
+}
+
+/// Фоновый watchdog для TTY/DRM-сессии: если главный цикл `calloop` наглухо
+/// зависает (deadlock/бесконечный цикл), libinput перестаёт принимать
+/// `Ctrl+Alt+Fn`. Watchdog фиксирует зависание и аварийно завершает процесс,
+/// чтобы ядро освободило DRM master и пользователь не потерял доступ к TTY.
+/// Настраивается через `SANDBOXWM_WATCHDOG_SECS` (по умолчанию 8 с; `0` отключает).
+struct MainLoopWatchdog {
+    started: Instant,
+    last_beat_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MainLoopWatchdog {
+    fn spawn() -> Self {
+        let abort_secs: u64 = std::env::var("SANDBOXWM_WATCHDOG_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8);
+        let started = Instant::now();
+        let last_beat_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handle = if abort_secs == 0 {
+            None
+        } else {
+            let beat = last_beat_ms.clone();
+            let stop_flag = stop.clone();
+            let abort_ms = abort_secs.saturating_mul(1000).max(2000);
+            let warn_ms = (abort_ms / 2).clamp(1500, 3000);
+            std::thread::Builder::new()
+                .name("sandboxwm-watchdog".into())
+                .spawn(move || {
+                    use std::sync::atomic::Ordering;
+                    let mut warned = false;
+                    while !stop_flag.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(500));
+                        if stop_flag.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let now_ms = started.elapsed().as_millis() as u64;
+                        let last = beat.load(Ordering::Relaxed);
+                        let stall_ms = now_ms.saturating_sub(last);
+                        if stall_ms >= abort_ms {
+                            eprintln!(
+                                "[watchdog] FATAL: main loop hung for {:.1}s — aborting to release DRM/TTY!",
+                                stall_ms as f64 / 1000.0
+                            );
+                            std::process::abort();
+                        } else if stall_ms >= warn_ms {
+                            if !warned {
+                                eprintln!(
+                                    "[watchdog] WARNING: main loop stalled for {:.1}s",
+                                    stall_ms as f64 / 1000.0
+                                );
+                                warned = true;
+                            }
+                        } else {
+                            warned = false;
+                        }
+                    }
+                })
+                .ok()
+        };
+        Self {
+            started,
+            last_beat_ms,
+            stop,
+            handle,
+        }
+    }
+
+    fn heartbeat(&self) {
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        self.last_beat_ms
+            .store(now_ms, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Drop for MainLoopWatchdog {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
         }
     }
 }

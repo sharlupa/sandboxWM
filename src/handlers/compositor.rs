@@ -60,9 +60,10 @@ impl CompositorHandler for AppState {
         // т.к. мигание курсора терминала триггерит commit). Тайловые позиции
         // выставляются в new_toplevel / remove_window_common и отложенной
         // раскладкой (layout_dirty).
+        let root = crate::input::constraints::root_surface(surface);
         let mut found = None;
         for window in self.space.elements() {
-            if window.wl_surface().as_ref().map(|s| s.as_ref()) == Some(surface) {
+            if window.wl_surface().as_deref() == Some(&root) {
                 found = Some(window.clone());
                 break;
             }
@@ -70,7 +71,6 @@ impl CompositorHandler for AppState {
         if found.is_none() {
             // Окно скрытого рабочего стола: на экране его нет, но ответ на
             // configure засчитываем, иначе после возврата ему не уйдёт новый.
-            let root = crate::input::constraints::root_surface(surface);
             if let Some(window) =
                 self.find_hidden_window(|w| w.wl_surface().as_deref() == Some(&root))
             {
@@ -161,19 +161,22 @@ impl CompositorHandler for AppState {
                 .map_or(false, |x| x.is_override_redirect());
             let size = window.geometry().size;
             if !is_or && size.w > 1 && size.h > 1 {
-                if self.pieces_of(&window).next().is_none() {
-                    // Первый настоящий буфер: в физике окно получает тело
-                    // (или сохранённое место из сессии); в тайлинге —
-                    // только сохранённое место на будущее.
-                    if self.layout_mode == LayoutMode::Physics && self.transition.is_none() {
-                        self.physics_spawn_window(&window);
-                    } else if self.restorer.is_some() {
-                        self.restore_window_for_later(&window);
+                let win_ws = self.workspace_of_window(&window);
+                self.with_workspace(win_ws, |s| {
+                    if s.pieces_of(&window).next().is_none() {
+                        // Первый настоящий буфер: в физике окно получает тело
+                        // (или сохранённое место из сессии); в тайлинге —
+                        // только сохранённое место на будущее.
+                        if s.layout_mode == LayoutMode::Physics && s.transition.is_none() {
+                            s.physics_spawn_window(&window);
+                        } else if s.restorer.is_some() {
+                            s.restore_window_for_later(&window);
+                        }
+                    } else {
+                        // Клиент сменил размер — коллайдер следует за окном.
+                        s.physics_window_resized(&window);
                     }
-                } else {
-                    // Клиент сменил размер — коллайдер следует за окном.
-                    self.physics_window_resized(&window);
-                }
+                });
             }
 
             // During active resize: do NOT call apply_window_geometry or

@@ -105,6 +105,17 @@ pub fn spawn_command_with_display(command: &str, xdisplay: Option<u32>) -> std::
     if let Some(d) = xdisplay {
         cmd.env("DISPLAY", format!(":{d}"));
     }
+    if let Some(tmp) = std::env::var_os("TMPDIR")
+        && !std::path::Path::new(&tmp).is_dir()
+    {
+        cmd.env_remove("TMPDIR");
+    }
+    // Do not leak nix-shell's 64-bit dev LD_LIBRARY_PATH into child apps
+    // (breaks Steam pressure-vessel 32-bit GL/Vulkan container imports on NixOS).
+    if std::env::var_os("IN_NIX_SHELL").is_some() {
+        cmd.env_remove("LD_LIBRARY_PATH");
+        cmd.env_remove("IN_NIX_SHELL");
+    }
     cmd.spawn()
 }
 

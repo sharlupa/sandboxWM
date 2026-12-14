@@ -93,12 +93,22 @@ fn handle_key(
     key_state: KeyState,
 ) -> FilterResult<()> {
     // Ctrl+Alt+F1..F12 -> switch virtual terminal (TTY / libseat mode).
+    // Match XF86Switch_VT_n, modified/base F1..F12 keysyms, or raw evdev F1..F12
+    // even if another modifier (e.g. Super) got stuck.
     if key_state == KeyState::Pressed {
         let vt_from_xf86 = (0x1008_FE01..=0x1008_FE0C)
             .contains(&keysym)
             .then(|| (keysym - 0x1008_FE00) as i32);
-        let vt_from_fn = if modifiers.ctrl && modifiers.alt && !modifiers.logo {
+        let vt_from_evdev = match evdev {
+            59..=68 => Some((evdev - 58) as i32), // KEY_F1..KEY_F10
+            87 => Some(11),                       // KEY_F11
+            88 => Some(12),                       // KEY_F12
+            _ => None,
+        };
+        let vt_from_fn = if modifiers.ctrl && modifiers.alt {
             vt_number_from_keysym(keysym)
+                .or_else(|| vt_number_from_keysym(base))
+                .or(vt_from_evdev)
         } else {
             None
         };

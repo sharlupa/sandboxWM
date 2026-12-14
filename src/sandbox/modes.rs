@@ -102,7 +102,10 @@ impl AppState {
             .space
             .elements()
             .filter(|w| !Self::is_override_redirect(w) && self.workspace_of_window(w) == cur_ws)
-            .filter_map(|w| Some((w.clone(), self.space.element_geometry(w)?)))
+            .filter_map(|w| {
+                let geo = self.space.element_geometry(w)?;
+                (geo.size.w > 1 && geo.size.h > 1).then_some((w.clone(), geo))
+            })
             .collect();
 
         let cam_to = self.saved_camera;

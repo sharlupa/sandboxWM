@@ -658,14 +658,15 @@ pub(super) fn handle_pointer_button(
     let mode = state.with_workspace(ws_idx, |s| s.layout_mode);
     let fs_on_out = out.as_ref().and_then(|o| state.fullscreen_on_output(o));
 
-    if btn_state == ButtonState::Released
-        && state.floating_drag.is_some()
-        && (button == BTN_LEFT || button == 273)
-    {
+    if btn_state == ButtonState::Released && state.floating_drag.is_some() {
         state.floating_drag = None;
         state.cursor_status = smithay::input::pointer::CursorImageStatus::default_named();
         state.queue_pointer_refresh();
         state.needs_render = true;
+        return;
+    }
+    if btn_state == ButtonState::Released && button == BTN_LEFT && state.resize_window.is_some() {
+        state.end_resize();
         return;
     }
     if mode == LayoutMode::Tiling
@@ -798,9 +799,19 @@ pub(super) fn handle_pointer_button(
     }
 
     if !pressed {
-        // End resize on LMB release even if Super was released first.
-        if button == BTN_LEFT && state.resize_window.is_some() {
-            state.end_resize();
+        // End any active physics drag/pan even if the pointer moved to a Tiling monitor.
+        let mut active_ws: Vec<usize> = state.active_workspaces.values().copied().collect();
+        active_ws.push(state.active_workspace);
+        active_ws.sort_unstable();
+        active_ws.dedup();
+        for w_idx in active_ws {
+            state.with_workspace(w_idx, |s| {
+                s.physics_drag_end();
+                s.soft_grab_end();
+                if button == BTN_MIDDLE {
+                    s.physics_camera_pan_end();
+                }
+            });
         }
         return;
     }

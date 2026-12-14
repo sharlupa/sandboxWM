@@ -53,12 +53,18 @@ impl XWaylandShellHandler for AppState {
             self.focus_window(&window);
         }
         self.queue_pointer_refresh();
+        self.needs_render = true;
     }
 }
 smithay::delegate_xwayland_shell!(AppState);
 
 impl XwmHandler for AppState {
     fn disconnected(&mut self, _xwm: XwmId) {
+        // Clear xwm BEFORE remove_window_common so we never attempt X11 calls
+        // (such as sync_x11_stacking) on the dead connection.
+        self.xwm = None;
+        self.last_x11_stacking.clear();
+        self.x11_stacking_dirty = false;
         let mut x11_windows: Vec<Window> = self
             .space
             .elements()
@@ -71,7 +77,6 @@ impl XwmHandler for AppState {
         for w in x11_windows {
             self.remove_window_common(&w);
         }
-        self.xwm = None;
         self.xwayland_client = None;
         self.pending_x11_focus = None;
         self.xdisplay = None;
@@ -182,6 +187,9 @@ impl XwmHandler for AppState {
     fn new_override_redirect_window(&mut self, _xwm: XwmId, _surface: X11Surface) {}
 
     fn map_window_request(&mut self, _xwm: XwmId, surface: X11Surface) {
+        if self.x11_window(&surface).is_some() {
+            return;
+        }
         if let Err(e) = surface.set_mapped(true) {
             eprintln!("[xwayland] set_mapped failed: {e:?}");
             return;
@@ -254,12 +262,17 @@ impl XwmHandler for AppState {
             self.focus_window(&window);
         }
         self.sync_x11_stacking();
+        // Keep dirty until first commit (after MapNotify registers the window in Smithay's XWM stack).
+        self.x11_stacking_dirty = true;
         self.sync_toplevel_protocols();
         self.queue_pointer_refresh();
         self.needs_render = true;
     }
 
     fn mapped_override_redirect_window(&mut self, _xwm: XwmId, surface: X11Surface) {
+        if self.x11_window(&surface).is_some() {
+            return;
+        }
         // Меню/тултипы/сплэши: кладём как есть, без тайлинга и без фокуса.
         let geo = surface.geometry();
         let out = self
@@ -281,28 +294,11 @@ impl XwmHandler for AppState {
     }
 
     fn unmapped_window(&mut self, _xwm: XwmId, surface: X11Surface) {
-        if surface.is_override_redirect() {
-            if let Some(window) = self.x11_window(&surface) {
-                self.window_workspace.remove(&window);
-                self.space.unmap_elem(&window);
-                for ws in &mut self.workspaces {
-                    ws.windows.retain(|w| w != &window);
-                }
-                self.x11_stacking_dirty = true;
-                self.sync_x11_stacking();
-                self.queue_pointer_refresh();
-                self.needs_render = true;
-            }
-            return;
-        }
-        if let Some(window) = self.x11_window(&surface) {
-            self.remove_window_common(&window);
-        }
-        let _ = surface.set_mapped(false);
+        self.unmap_x11_surface(surface, true);
     }
 
-    fn destroyed_window(&mut self, xwm: XwmId, surface: X11Surface) {
-        self.unmapped_window(xwm, surface);
+    fn destroyed_window(&mut self, _xwm: XwmId, surface: X11Surface) {
+        self.unmap_x11_surface(surface, false);
     }
 
     fn configure_request(
@@ -336,16 +332,19 @@ impl XwmHandler for AppState {
                 geo.loc.y = y;
             }
             if let Some(w) = w {
-                geo.size.w = w as i32;
+                geo.size.w = (w as i32).clamp(1, 16384);
             }
             if let Some(h) = h {
-                geo.size.h = h as i32;
+                geo.size.h = (h as i32).clamp(1, 16384);
             }
             let _ = surface.configure(geo);
         } else if let Some(window) = window
             && self.floating_windows.contains_key(&window)
             && !self.is_fullscreen(&window)
             && !self.maximized_windows.contains_key(&window)
+            && self.with_workspace(self.workspace_of_window(&window), |s| {
+                s.layout_mode == LayoutMode::Tiling
+            })
         {
             let cur = self.floating_windows.get(&window).copied().unwrap_or_default();
             let mut geo = cur;
@@ -356,10 +355,10 @@ impl XwmHandler for AppState {
                 geo.loc.y = y;
             }
             if let Some(w) = w {
-                geo.size.w = (w as i32).max(64);
+                geo.size.w = (w as i32).clamp(64, 16384);
             }
             if let Some(h) = h {
-                geo.size.h = (h as i32).max(64);
+                geo.size.h = (h as i32).clamp(64, 16384);
             }
             let constrained = self.constrain_floating(&window, geo);
             self.floating_windows.insert(window.clone(), constrained);
@@ -382,6 +381,9 @@ impl XwmHandler for AppState {
         above: Option<u32>,
     ) {
         // Override-redirect окна двигают себя сами (меню Steam и т.п.).
+        // ВАЖНО: не вызывать здесь `sync_x11_stacking()` — X11 только что
+        // сообщил о своём порядке стека; обратный `update_stacking_order_downwards`
+        // вызывает бесконечный цикл `ConfigureNotify ↔ ConfigureWindow` и вешает WM.
         if surface.is_override_redirect() {
             let window = self
                 .space
@@ -390,9 +392,11 @@ impl XwmHandler for AppState {
                 .cloned();
             if let Some(window) = window {
                 let above_idx = above.and_then(|above_id| {
-                    self.space
-                        .elements()
-                        .position(|w| w.x11_surface().is_some_and(|x| x.window_id() == above_id))
+                    self.space.elements().position(|w| {
+                        w.x11_surface().is_some_and(|x| {
+                            x.window_id() == above_id || x.mapped_window_id() == Some(above_id)
+                        })
+                    })
                 });
                 if let Some(idx) = above_idx {
                     let above_list: Vec<Window> = self
@@ -407,9 +411,8 @@ impl XwmHandler for AppState {
                         self.space.raise_element(&w, false);
                     }
                 } else {
-                    self.space.map_element(window, geometry.loc, above.is_some());
+                    self.space.map_element(window, geometry.loc, false);
                 }
-                self.sync_x11_stacking();
                 self.queue_pointer_refresh();
                 self.needs_render = true;
             }
@@ -564,7 +567,44 @@ impl AppState {
     /// сюда шёл порядок Space снизу вверх, и X-стек получался перевёрнутым:
     /// окно в фокусе (и полноэкранная игра) оказывалось в X внизу, а клики
     /// уходили окнам, лежащим под ним.
+    fn unmap_x11_surface(&mut self, surface: X11Surface, clear_mapped: bool) {
+        if surface.is_override_redirect() {
+            if let Some(window) = self.x11_window(&surface) {
+                self.window_workspace.remove(&window);
+                self.space.unmap_elem(&window);
+                self.snapshots.remove(&window);
+                self.floating_checked.remove(&window);
+                self.pending_configures.remove(&window);
+                if self
+                    .pointer_grab_target
+                    .as_ref()
+                    .is_some_and(|t| &t.window == &window)
+                {
+                    self.pointer_grab_target = None;
+                }
+                for ws in &mut self.workspaces {
+                    ws.windows.retain(|w| w != &window);
+                }
+                self.x11_stacking_dirty = true;
+                self.sync_x11_stacking();
+                self.queue_pointer_refresh();
+                self.needs_render = true;
+            }
+            return;
+        }
+        if let Some(window) = self.x11_window(&surface) {
+            self.remove_window_common(&window);
+        }
+        if clear_mapped {
+            let _ = surface.set_mapped(false);
+        }
+    }
+
     pub fn sync_x11_stacking(&mut self) {
+        if self.xwm.is_none() {
+            self.x11_stacking_dirty = false;
+            return;
+        }
         let visible = self
             .space
             .elements()
@@ -576,9 +616,28 @@ impl AppState {
             .flat_map(|ws| ws.windows.iter())
             .filter_map(|w| w.x11_surface().cloned());
         let order: Vec<smithay::xwayland::X11Surface> = visible.chain(hidden).collect();
+        let ids: Vec<u32> = order.iter().map(|x| x.window_id()).collect();
+        if !self.x11_stacking_dirty && ids == self.last_x11_stacking {
+            return;
+        }
+        // Circuit breaker: cap X11 restack rate so an event storm can never
+        // starve the compositor event loop or block TTY switching.
+        let now = std::time::Instant::now();
+        if now.duration_since(self.x11_restack_budget.0) >= std::time::Duration::from_secs(1) {
+            self.x11_restack_budget = (now, 0);
+        }
+        if self.x11_restack_budget.1 >= 60 {
+            if self.x11_restack_budget.1 == 60 {
+                eprintln!("[xwayland] restack rate limit reached (>60/s); throttling");
+                self.x11_restack_budget.1 += 1;
+            }
+            return;
+        }
+        self.x11_restack_budget.1 += 1;
         if let Some(xwm) = self.xwm.as_mut() {
             let _ = xwm.update_stacking_order_downwards(order.iter());
         }
+        self.last_x11_stacking = ids;
         self.x11_stacking_dirty = false;
     }
 

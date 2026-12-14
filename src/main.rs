@@ -612,6 +612,9 @@ fn run_winit(
                     crate::cursor::send_frames(&state.cursor_status, &output, now);
                     if rendered_ok {
                         state.needs_render = false;
+                    } else {
+                        // Avoid busy-spinning on persistent bind/render errors.
+                        state.needs_render = false;
                     }
                 }
 

@@ -1166,10 +1166,14 @@ pub fn relaunch_commands(data: &SessionData) -> Vec<(Vec<String>, Option<String>
 }
 
 /// Запускает приложение отвязанным от композитора: своя группа процессов,
-/// stdin/stdout/stderr → /dev/null, `WAYLAND_DISPLAY` наш (`DISPLAY`
-/// наследуется — XWayland-окна и X11-модули Electron). Несуществующая `cwd` →
-/// `$HOME`. Завершившийся процесс подбирается фоновым потоком (без зомби).
-pub fn spawn(argv: &[String], cwd: Option<&str>, wayland_display: &str) -> io::Result<Child> {
+/// stdin/stdout/stderr → /dev/null, `WAYLAND_DISPLAY` и `DISPLAY` наши.
+/// Несуществующая `cwd` → `$HOME`. Завершившийся процесс подбирается фоновым потоком (без зомби).
+pub fn spawn(
+    argv: &[String],
+    cwd: Option<&str>,
+    wayland_display: &str,
+    xdisplay: Option<u32>,
+) -> io::Result<Child> {
     let Some((program, args)) = argv.split_first().filter(|(p, _)| !p.is_empty()) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1185,6 +1189,18 @@ pub fn spawn(argv: &[String], cwd: Option<&str>, wayland_display: &str) -> io::R
         .process_group(0);
     if !wayland_display.is_empty() {
         cmd.env("WAYLAND_DISPLAY", wayland_display);
+    }
+    if let Some(d) = xdisplay {
+        cmd.env("DISPLAY", format!(":{d}"));
+    }
+    if let Some(tmp) = std::env::var_os("TMPDIR")
+        && !Path::new(&tmp).is_dir()
+    {
+        cmd.env_remove("TMPDIR");
+    }
+    if std::env::var_os("IN_NIX_SHELL").is_some() {
+        cmd.env_remove("LD_LIBRARY_PATH");
+        cmd.env_remove("IN_NIX_SHELL");
     }
     let home = env_nonempty("HOME").map(PathBuf::from);
     let dir = cwd
@@ -1960,10 +1976,11 @@ mod tests {
 
     #[test]
     fn spawn_basic() {
-        assert!(spawn(&[], None, "wayland-test").is_err());
-        assert!(spawn(&argv(&[""]), None, "wayland-test").is_err());
-        assert!(spawn(&argv(&["/nonexistent/sandboxwm-binary"]), None, "w").is_err());
-        let mut child = spawn(&argv(&["true"]), Some("/nonexistent-dir"), "wayland-test").unwrap();
+        assert!(spawn(&[], None, "wayland-test", None).is_err());
+        assert!(spawn(&argv(&[""]), None, "wayland-test", None).is_err());
+        assert!(spawn(&argv(&["/nonexistent/sandboxwm-binary"]), None, "w", None).is_err());
+        let mut child =
+            spawn(&argv(&["true"]), Some("/nonexistent-dir"), "wayland-test", Some(1)).unwrap();
         assert!(child.wait().unwrap().success());
     }
 }

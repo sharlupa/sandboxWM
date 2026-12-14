@@ -136,6 +136,11 @@ pub struct AppState {
     /// Новое X11-окно попадает в X-стек Smithay только после MapNotify —
     /// порядок нужно повторить на его первом коммите.
     pub x11_stacking_dirty: bool,
+    /// Последний синхронизированный X11-стек (ID окон сверху вниз), чтобы
+    /// избегать лишних `grab_server()` / `ConfigureWindow` и циклов restack.
+    pub last_x11_stacking: Vec<u32>,
+    /// Ограничитель частоты X11 restack (защита от event-шторма).
+    pub x11_restack_budget: (std::time::Instant, u32),
     pub xdisplay: Option<u32>,
     pub xwayland_client: Option<smithay::reexports::wayland_server::Client>,
     pub xwayland_retry: Option<std::time::Instant>,
@@ -459,6 +464,8 @@ impl AppState {
             xwayland_shell_state,
             xwm: None,
             x11_stacking_dirty: false,
+            last_x11_stacking: Vec::new(),
+            x11_restack_budget: (std::time::Instant::now(), 0),
             xdisplay: None,
             xwayland_client: None,
             xwayland_retry: None,

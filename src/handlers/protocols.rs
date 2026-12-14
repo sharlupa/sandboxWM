@@ -170,8 +170,19 @@ impl AppState {
             }
             return feedback;
         }
+        let ws_idx = self
+            .workspace_for_output(&output.name())
+            .unwrap_or(self.active_workspace);
+        let fullscreen = self.fullscreen_on_output(output);
         for window in self.space.elements() {
-            if !self.space.outputs_for_element(window).contains(output) {
+            let is_or = window
+                .x11_surface()
+                .is_some_and(|x| x.is_override_redirect());
+            let on_output = fullscreen.as_ref() == Some(window)
+                || is_or
+                || self.space.outputs_for_element(window).contains(output)
+                || self.workspace_of_window(window) == ws_idx;
+            if !on_output {
                 continue;
             }
             // Resolve primary output outside `take_presentation_feedback`: Smithay holds

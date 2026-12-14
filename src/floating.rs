@@ -9,16 +9,14 @@ pub fn fit_geometry(
     mut rect: Rectangle<i32, Logical>,
     area: Rectangle<i32, Logical>,
 ) -> Rectangle<i32, Logical> {
-    rect.size.w = rect.size.w.clamp(1, area.size.w.max(1));
-    rect.size.h = rect.size.h.clamp(1, area.size.h.max(1));
-    rect.loc.x = rect
-        .loc
-        .x
-        .clamp(area.loc.x, area.loc.x + area.size.w - rect.size.w);
-    rect.loc.y = rect
-        .loc
-        .y
-        .clamp(area.loc.y, area.loc.y + area.size.h - rect.size.h);
+    let max_w = area.size.w.max(1);
+    let max_h = area.size.h.max(1);
+    rect.size.w = rect.size.w.clamp(1, max_w);
+    rect.size.h = rect.size.h.clamp(1, max_h);
+    let max_x = area.loc.x + (area.size.w - rect.size.w).max(0);
+    let max_y = area.loc.y + (area.size.h - rect.size.h).max(0);
+    rect.loc.x = rect.loc.x.clamp(area.loc.x, max_x);
+    rect.loc.y = rect.loc.y.clamp(area.loc.y, max_y);
     rect
 }
 
@@ -54,14 +52,12 @@ pub fn fit_multi_output(
             })
             .copied()
             .unwrap();
-        rect.loc.y = rect
-            .loc
-            .y
-            .clamp(best.loc.y - rect.size.h + margin, best.loc.y + best.size.h - margin);
-        rect.loc.x = rect
-            .loc
-            .x
-            .clamp(best.loc.x - rect.size.w + margin, best.loc.x + best.size.w - margin);
+        let min_y = best.loc.y - rect.size.h + margin;
+        let max_y = (best.loc.y + best.size.h - margin).max(min_y);
+        rect.loc.y = rect.loc.y.clamp(min_y, max_y);
+        let min_x = best.loc.x - rect.size.w + margin;
+        let max_x = (best.loc.x + best.size.w - margin).max(min_x);
+        rect.loc.x = rect.loc.x.clamp(min_x, max_x);
         return rect;
     }
     fit_geometry(rect, outputs[0])
@@ -138,6 +134,9 @@ impl AppState {
     }
 
     pub fn detect_floating(&mut self, window: &Window) {
+        if self.is_fullscreen(window) {
+            return;
+        }
         if !self.floating_checked.insert(window.clone()) {
             return;
         }
